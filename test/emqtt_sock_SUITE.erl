@@ -219,6 +219,34 @@ send_and_recv_with(Sock) ->
     {ok, Stats} = emqtt_sock:getstat(Sock, [send_cnt, recv_cnt]),
     Stats = [{send_cnt, SendCnt + 1}, {recv_cnt, RecvCnt + 1}].
 
+%% A server that offers only a CBC suite, which is in
+%% `ssl:cipher_suites(all, V)' but not in OTP's default list.
+%% With `versions' set and `ciphers' absent, the client must use the OTP
+%% default and fail the handshake; it connects only when it sets `ciphers'.
+t_default_ciphers_from_otp(Config) ->
+    LegacySuite = #{key_exchange => ecdhe_ecdsa, cipher => aes_128_cbc,
+                    mac => sha256, prf => sha256},
+    ?assert(lists:member(LegacySuite, ssl:cipher_suites(all, 'tlsv1.2'))),
+    ?assertNot(lists:member(LegacySuite, ssl:cipher_suites(default, 'tlsv1.2'))),
+    ServerOpts = [ {verify, verify_none}
+                 , {versions, ['tlsv1.2']}
+                 , {ciphers, [LegacySuite]}
+                 | ?config(common_server_cert_files, Config)],
+    ClientOpts = [{verify, verify_none}, {versions, ['tlsv1.2']}],
+    Connect = fun(Opts) ->
+                      {Server, LSock} = ssl_server:start_link(0, ServerOpts),
+                      {ok, {_, Port}} = ssl:sockname(LSock),
+                      Res = emqtt_sock:connect("localhost", Port, [{ssl_opts, Opts}], 3000),
+                      {Server, Res}
+              end,
+    {_, Res1} = Connect(ClientOpts),
+    ?assertMatch({error, _}, Res1),
+    {Server2, Res2} = Connect([{ciphers, [LegacySuite]} | ClientOpts]),
+    {ok, Sock} = Res2,
+    send_and_recv_with(Sock),
+    ok = emqtt_sock:close(Sock),
+    ssl_server:stop(Server2).
+
 tlsv13_connect_test(Config) ->
     ServerSslOpts = ?config(server_ssl_opts, Config),
     ClientSslOpts = ?config(client_ssl_opts, Config),

@@ -60,11 +60,11 @@ connect(Host, Port, SockOpts, Timeout) ->
 
 ssl_upgrade(Host, Sock, SslOpts0, Timeout) ->
     TlsVersions = proplists:get_value(versions, SslOpts0, []),
-    Ciphers = proplists:get_value(ciphers, SslOpts0, default_ciphers(TlsVersions)),
-    SslOpts1 = merge_opts(SslOpts0, [{ciphers, Ciphers}]),
-    SslOpts2 = apply_sni(SslOpts1, Host),
-    SslOpts3 = apply_host_check_fun(SslOpts2),
-    SslOpts = maybe_drop_incompatible_options(TlsVersions, SslOpts3),
+    %% `ciphers' is passed through only when the caller sets it.
+    %% Otherwise OTP `ssl' picks its default suites.
+    SslOpts1 = apply_sni(SslOpts0, Host),
+    SslOpts2 = apply_host_check_fun(SslOpts1),
+    SslOpts = maybe_drop_incompatible_options(TlsVersions, SslOpts2),
     case ssl:connect(Sock, SslOpts, Timeout) of
         {ok, SslSock} ->
             {ok, #ssl_socket{tcp = Sock, ssl = SslSock}};
@@ -157,12 +157,6 @@ merge_opts(Defaults, Options) ->
          (Opt, Acc) ->
           lists:usort([Opt | Acc])
       end, Defaults, Options).
-
-default_ciphers(TlsVersions) ->
-    lists:foldl(
-        fun(TlsVer, Ciphers) ->
-            Ciphers ++ ssl:cipher_suites(all, TlsVer)
-        end, [], TlsVersions).
 
 apply_sni(Opts, Host) ->
     case lists:keyfind(server_name_indication, 1, Opts) of
