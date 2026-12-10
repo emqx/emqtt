@@ -1,3 +1,15 @@
+# Unreleased
+
+- fix: leave the default cipher suites to OTP `ssl`. When `ssl_opts` set
+  `versions` but not `ciphers`, emqtt offered every suite in
+  `ssl:cipher_suites(all, Version)`, including static RSA and CBC suites.
+  emqtt now passes `ciphers` to `ssl` only when the caller sets it, so OTP
+  offers its default suites, which are all forward-secret. To connect to a
+  server that supports only older suites, set `ciphers` in `ssl_opts`.
+- feat: add the `--ciphers` CLI option, a comma separated list of cipher
+  suite names. Before, `--tls-version` (default `tlsv1.2`) made the CLI offer
+  every suite and there was no way to choose them.
+
 # 1.16.2
 
 - fix: reset the keepalive state when reconnecting. A connection lost with a
