@@ -1,4 +1,4 @@
-# Unreleased
+# 1.16.3
 
 - fix: leave the default cipher suites to OTP `ssl`. When `ssl_opts` set
   `versions` but not `ciphers`, emqtt offered every suite in
