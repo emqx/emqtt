@@ -68,6 +68,10 @@
           "Enable ssl/tls or not"},
          {tls_version, undefined, "tls-version", {atom, 'tlsv1.2'},
           "TLS protocol version used when the client connects to the broker"},
+         {ciphers, undefined, "ciphers", string,
+          "Comma separated TLS cipher suites, e.g. "
+          "TLS_AES_256_GCM_SHA384,ECDHE-RSA-AES256-GCM-SHA384. "
+          "Default: the OTP ssl default suites"},
          {cafile, undefined, "CAfile", string,
           "Path to a file containing pem-encoded ca certificates"},
          {cert, undefined, "cert", string,
@@ -328,6 +332,8 @@ parse_cmd_opts([{tls_version, Version} | Opts], Acc)
   when Version =:= 'tlsv1' orelse Version =:= 'tlsv1.1'orelse
        Version =:= 'tlsv1.2' orelse Version =:= 'tlsv1.3' ->
     parse_cmd_opts(Opts, maybe_append(ssl_opts, {versions, [Version]}, Acc));
+parse_cmd_opts([{ciphers, Ciphers} | Opts], Acc) ->
+    parse_cmd_opts(Opts, maybe_append(ssl_opts, {ciphers, parse_ciphers(Ciphers)}, Acc));
 parse_cmd_opts([{cafile, CAFile} | Opts], Acc) ->
     parse_cmd_opts(Opts, maybe_append(ssl_opts, {cacertfile, CAFile}, Acc));
 parse_cmd_opts([{cert, Cert} | Opts], Acc) ->
@@ -364,6 +370,14 @@ parse_cmd_opts([{verify, IsVerify} | Opts], Acc) ->
     parse_cmd_opts(Opts, maybe_append(ssl_opts, {verify, V}, Acc));
 parse_cmd_opts([_ | Opts], Acc) ->
     parse_cmd_opts(Opts, Acc).
+
+parse_ciphers(Ciphers) ->
+    lists:map(fun(Name) ->
+                      case ssl:str_to_suite(Name) of
+                          #{} = Suite -> Suite;
+                          {error, _} -> log_halt("Error: unknown cipher suite ~s~n", [Name])
+                      end
+              end, string:lexemes(Ciphers, ",")).
 
 maybe_append(Key, Value, TupleList) ->
     case lists:keytake(Key, 1, TupleList) of

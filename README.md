@@ -63,6 +63,7 @@ A long option can have the following syntax:
             [--enable-quic [<enable_quic>]]
             [--enable-ssl [<enable_ssl>]]
             [--tls-version [<tls_version>]]
+            [--ciphers <ciphers>]
             [--CAfile <cafile>] [--cert <cert>] [--key <key>]
             [--payload <payload>]
             [--file <path/to/file>]
@@ -161,6 +162,10 @@ A long option can have the following syntax:
 
 &ensp;&ensp;Specify which TLS protocol version to use when communicating with the broker. Valid options are tlsv1.3, tlsv1.2, tlsv1.1 and tlsv1. Defaults to tlsv1.2.
 
+<span id="ciphers">**`--ciphers`**</span>
+
+&ensp;&ensp;Specify the TLS cipher suites to offer, as a comma separated list of RFC or OpenSSL names, for example `TLS_AES_256_GCM_SHA384,ECDHE-RSA-AES256-GCM-SHA384`. Defaults to the OTP `ssl` default suites, which are all forward-secret. Set it to connect to a server that supports only older suites.
+
 <span id="CAfile">**`--CAfile`**</span>
 
 &ensp;&ensp;Specify the path to a file containing PEM encoded CA certificates. This must be used in conjunction with `--enable-ssl`.
@@ -219,6 +224,7 @@ Client emqtt-zhouzibodeMacBook-Pro-1e4677ab46cecf1298ac sent DISCONNECT
             [--enable-quic [<enable_quic>]]
             [--enable-ssl [<enable_ssl>]]
             [--tls-version [<tls_version>]]
+            [--ciphers <ciphers>]
             [--CAfile <cafile>] [--cert <cert>]
             [--key <key>]
             [--retain-as-publish [<retain_as_publish>]]
