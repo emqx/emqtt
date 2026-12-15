@@ -208,6 +208,7 @@ t_quic_security(Config) ->
           [{[], false},
            {[{ssl, true}], false},
            {[{ssl, false}], true},
+           {[{ssl, false}, {ssl, true}], true},
            {[{quic_opts, {[{disable_1rtt_encryption, true}], []}}], true}])
     after
         quic_server:stop(Server)

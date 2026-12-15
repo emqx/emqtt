@@ -109,7 +109,7 @@
 
 -ifdef(TEST).
 %% Exported only for eunit (see test/emqtt_tests.erl).
--export([connack_properties_to_merge/1]).
+-export([connack_properties_to_merge/1, connect_opts/2]).
 -endif.
 
 -ifdef(UPGRADE_TEST_CHEAT).
@@ -750,8 +750,7 @@ init([Options]) ->
     process_flag(trap_exit, true),
     ClientId = maybe_rand_id(proplists:get_value(proto_ver, Options, v4),
                              proplists:get_value(clientid, Options, ?NO_CLIENT_ID)),
-    State = check_options(
-              init(Options,
+    State = init(Options,
                    #state{host            = {127,0,0,1},
                           port            = 1883,
                           hosts           = [],
@@ -782,7 +781,7 @@ init([Options]) ->
                           qoe             = false,
                           last_packet_id  = 1,
                           pendings        = queue:new()
-                         })),
+                         }),
     {ok, initialized, init_parse_state(State)}.
 
 maybe_rand_id(v5, ?NO_CLIENT_ID) -> ?NO_CLIENT_ID;
@@ -822,10 +821,10 @@ init([{tcp_opts, TcpOpts} | Opts], State = #state{sock_opts = SockOpts}) ->
     init(Opts, State#state{sock_opts = merge_opts(SockOpts, TcpOpts)});
 init([{quic_opts, {_ConnOpts, _StreamOpts}} = QuicOpts | Opts], State = #state{sock_opts = SockOpts}) ->
     init(Opts, State#state{sock_opts = merge_opts(SockOpts, [QuicOpts])});
-init([{ssl, Enable} | Opts], State = #state{extra = Extra}) when is_boolean(Enable) ->
-    init(Opts, State#state{extra = Extra#{ssl => Enable}});
-init([{ssl_opts, SslOpts} | Opts], State = #state{extra = Extra}) ->
-    init(Opts, State#state{extra = Extra#{ssl_opts => SslOpts}});
+init([{ssl, _} = Opt | Opts], State) ->
+    init_ssl(Opt, ssl_opts, Opts, State);
+init([{ssl_opts, _} = Opt | Opts], State) ->
+    init_ssl(Opt, ssl, Opts, State);
 init([{ws_path, Path} | Opts], State = #state{sock_opts = SockOpts}) ->
     init(Opts, State#state{sock_opts = [{ws_path, Path}|SockOpts]});
 init([{ws_transport_options, TransportOptions} | Opts], State = #state{sock_opts = SockOpts}) ->
@@ -969,18 +968,27 @@ merge_opts(Defaults, Options) ->
           lists:usort([Opt | Acc])
       end, Defaults, Options).
 
-%% The transport is chosen after start_link. Only explicit SSL enables TLS
-%% on TCP, while QUIC needs the handshake options even with ssl=false.
-check_options(State = #state{extra = #{ssl := true} = Extra, sock_opts = SockOpts}) ->
-    ok = ssl:start(),
-    SslOpts = maps:get(ssl_opts, Extra, []),
-    State#state{sock_opts = merge_opts(SockOpts, [{ssl_opts, SslOpts}]),
-                extra = maps:remove(ssl_opts, Extra)};
-check_options(State) ->
-    State.
+%% Pair each ssl flag with the next available ssl_opts, in either order.
+%% TCP keeps the last enabled pair. QUIC needs the first settings for the
+%% handshake even when ssl is absent or false.
+init_ssl({Key, Value}, OtherKey, Opts, State = #state{extra = Extra, sock_opts = SockOpts}) ->
+    {Pair, Rest} =
+        case lists:keytake(OtherKey, 1, Opts) of
+            {value, {_, OtherValue}, Tail} -> {#{Key => Value, OtherKey => OtherValue}, Tail};
+            _ -> {#{Key => Value}, Opts}
+        end,
+    State1 = State#state{extra = maps:merge(Pair, Extra)},
+    case Pair of
+        #{ssl := true} ->
+            ok = ssl:start(),
+            SslOpts = maps:get(ssl_opts, Pair, []),
+            init(Rest, State1#state{sock_opts = merge_opts(SockOpts, [{ssl_opts, SslOpts}])});
+        _ ->
+            init(Rest, State1)
+    end.
 
 connect_opts(emqtt_quic, #state{extra = Extra, sock_opts = SockOpts}) ->
-    maps:to_list(maps:with([ssl, ssl_opts], Extra)) ++ SockOpts;
+    merge_opts(SockOpts, maps:to_list(maps:with([ssl, ssl_opts], Extra)));
 connect_opts(_, #state{sock_opts = SockOpts}) ->
     SockOpts.
 
