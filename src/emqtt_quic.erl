@@ -169,7 +169,6 @@ check_encryption(Conn, #{disable_1rtt_encryption := true}) ->
     case quicer:getopt(Conn, disable_1rtt_encryption) of
         {ok, true} -> ok;
         {ok, false} -> {error, {not_negotiated, disable_1rtt_encryption}};
-        not_found -> {error, {disable_1rtt_encryption, not_found}};
         {error, Reason} -> {error, {disable_1rtt_encryption, Reason}}
     end;
 check_encryption(_, _) ->
