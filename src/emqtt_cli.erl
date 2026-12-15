@@ -64,8 +64,9 @@
           "Enable websocket transport or not"},
          {enable_quic, undefined, "enable-quic", {boolean, false},
           "Enable quic transport or not"},
-         {enable_ssl, undefined, "enable-ssl", {boolean, false},
-          "Enable ssl/tls or not"},
+         {enable_ssl, undefined, "enable-ssl", boolean,
+          "Enable TLS for TCP. QUIC is encrypted by default. "
+          "Use false with QUIC only for unencrypted 1-RTT benchmarks"},
          {tls_version, undefined, "tls-version", {atom, 'tlsv1.2'},
           "TLS protocol version used when the client connects to the broker"},
          {cafile, undefined, "CAfile", string,
@@ -79,8 +80,8 @@
           "Use '--sni true' to apply the host name from '-h|--host' option "
           "as SNI, therwise use the host name to which the server's SSL "
           "certificate is issued"},
-         {verify, undefined, "verify", {boolean, false},
-          "TLS verify option, default: false "
+         {verify, undefined, "verify", boolean,
+          "Verify the server certificate (default true for QUIC, false for TCP)"
          },
          {log_level, undefined, "log-level", {atom, warning},
           "Log level: debug | info | warning | error"}
@@ -267,7 +268,14 @@ check_required_args(PubSub, Keys, Opts) ->
     end, Keys).
 
 parse_cmd_opts(Opts) ->
-    parse_cmd_opts(Opts, []).
+    %% Preserve omission for QUIC. The TLS version option is for OTP SSL.
+    case proplists:get_bool(enable_quic, Opts) of
+        true ->
+            parse_cmd_opts(proplists:delete(tls_version, Opts), []);
+        false ->
+            Verify = proplists:get_value(verify, Opts, false),
+            parse_cmd_opts([{verify, Verify} | proplists:delete(verify, Opts)], [])
+    end.
 
 parse_cmd_opts([], Acc) ->
     Acc;
@@ -390,7 +398,7 @@ enrich_clientid_opt(Opts) ->
 enrich_port_opt(Opts) ->
     case proplists:get_value(port, Opts) of
         undefined ->
-            Port = case proplists:get_value(ssl, Opts) of
+            Port = case proplists:get_bool(ssl, Opts) of
                         true -> 8883;
                         false -> 1883
                     end,
@@ -435,3 +443,38 @@ log_halt(Fmt, Args) ->
 ts() ->
     SystemTime = erlang:system_time(millisecond),
     calendar:system_time_to_rfc3339(SystemTime, [{unit, millisecond}, {time_designator, $T}]).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+quic_cli_options_test() ->
+    %% GIVEN the CLI parser used by the connect command
+    Parse = fun(Args) ->
+        {ok, {Opts, []}} = getopt:parse(?CONNECT_OPTS, Args),
+        enrich_port_opt(parse_cmd_opts(Opts))
+    end,
+
+    %% WHEN the user selects QUIC without security flags
+    Quic = Parse(["--enable-quic"]),
+    %% THEN the CLI preserves the port and leaves both security defaults to QUIC.
+    ?assertEqual(1883, get_value(port, Quic)),
+    ?assertEqual(undefined, get_value(ssl, Quic)),
+    ?assertEqual(undefined, get_value(ssl_opts, Quic)),
+
+    %% WHEN the user requests unencrypted 1-RTT with a private CA
+    Bench = Parse(["--enable-quic", "--enable-ssl=false", "--CAfile=ca.pem"]),
+    %% THEN the CA remains available for the TLS handshake.
+    ?assertEqual(false, get_value(ssl, Bench)),
+    ?assertEqual([{cacertfile, "ca.pem"}], get_value(ssl_opts, Bench)),
+
+    %% WHEN the user explicitly disables certificate verification
+    NoVerify = Parse(["--enable-quic", "--verify=false"]),
+    %% THEN the CLI passes verify_none to the client.
+    ?assertEqual([{verify, verify_none}], get_value(ssl_opts, NoVerify)),
+
+    %% WHEN the user enables TLS over TCP
+    Tls = Parse(["--enable-ssl"]),
+    %% THEN the existing TCP port and verification defaults still apply.
+    ?assertEqual(8883, get_value(port, Tls)),
+    ?assertEqual(verify_none, get_value(verify, get_value(ssl_opts, Tls))).
+-endif.

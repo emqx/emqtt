@@ -20,6 +20,30 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+legacy_tcp_ssl_options_test() ->
+    %% GIVEN repeated SSL flags and two distinct sets of TLS options
+    On = {ssl, true},
+    Off = {ssl, false},
+    A = {ssl_opts, [{cacertfile, "a.pem"}]},
+    B = {ssl_opts, [{cacertfile, "b.pem"}]},
+    lists:foreach(
+      fun({Opts, Expected}) ->
+          %% WHEN the client prepares options for a TCP connection
+          {ok, initialized, State} = emqtt:init([Opts]),
+          TcpOpts = emqtt:connect_opts(emqtt_sock, State),
+          %% THEN the last enabled pair wins, and a disabled pair never clears TLS.
+          ?assertEqual(Expected, proplists:lookup(ssl_opts, TcpOpts))
+      end,
+      [{[A], none},
+       {[Off, A], none},
+       {[Off, On], {ssl_opts, []}},
+       {[On, Off], {ssl_opts, []}},
+       {[On, A, B], A},
+       {[On, Off, A, B], A},
+       {[A, Off, B, On], B},
+       {[On, A, On, B], B},
+       {[On, A, On], {ssl_opts, []}}]).
+
 %%--------------------------------------------------------------------
 %% connack_properties_to_merge/1
 %%

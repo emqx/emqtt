@@ -27,6 +27,7 @@
         , is_running/0
         , restart_listener/1
         , set_ssl_options/2
+        , setup_quic_listener/2
         , kick_client/1
         , subscriptions/1
         , delay_authn/1
@@ -274,6 +275,17 @@ wait_until(Fun, _Timeout) ->
 %%--------------------------------------------------------------------
 %% TLS helpers
 
+%% Trust the test broker by name and by loopback address, using the
+%% client's default peer verification for both.
+setup_quic_listener(Id, Dir) ->
+    Host = "localhost",
+    CA = "quic_ca",
+    gen_ca(Dir, CA),
+    ok = gen_host_cert(Host, CA, Dir, false, ["IP:127.0.0.1", "IP:::1"]),
+    ok = set_ssl_options(Id, #{certfile => cert_name(Dir, Host),
+                               keyfile => key_name(Dir, Host)}),
+    [{cacertfile, ca_cert_name(Dir, CA)}].
+
 gen_ca(Path, Name) ->
   %% Generate ca.pem and ca.key which will be used to generate certs
   %% for hosts server and clients
@@ -301,8 +313,12 @@ gen_host_cert(H, CaName, Path) ->
     gen_host_cert(H, CaName, Path, false).
 
 gen_host_cert(H, CaName, Path, IsWildCard) ->
+  gen_host_cert(H, CaName, Path, IsWildCard, []).
+
+gen_host_cert(H, CaName, Path, IsWildCard, ExtraNames) ->
   ECKeyFile = filename(Path, "~s-ec.key", [CaName]),
   CN = maybe_wildcard(str(H), IsWildCard),
+  SAN = string:join(["DNS:" ++ CN | ExtraNames], ","),
   HKey = filename(Path, "~s.key", [H]),
   HCSR = filename(Path, "~s.csr", [H]),
   HPEM = filename(Path, "~s.pem", [H]),
@@ -312,13 +328,13 @@ gen_host_cert(H, CaName, Path, IsWildCard) ->
       io_lib:format(
         "openssl req -new -nodes -newkey ec:~s "
         "-keyout ~s -out ~s "
-        "-addext \"subjectAltName=DNS:~s\" "
+        "-addext \"subjectAltName=~s\" "
         "-addext keyUsage=digitalSignature,keyAgreement "
         "-subj \"/C=SE/O=Internet Widgits Pty Ltd/CN=~s\"",
-        [ECKeyFile, HKey, HCSR, CN, CN])),
+        [ECKeyFile, HKey, HCSR, SAN, CN])),
   create_file(HEXT,
               "keyUsage=digitalSignature,keyAgreement\n"
-              "subjectAltName=DNS:~s\n", [CN]),
+              "subjectAltName=~s\n", [SAN]),
   CERT_Cmd =
     lists:flatten(
       io_lib:format(

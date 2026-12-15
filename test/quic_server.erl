@@ -24,10 +24,11 @@ start_link(Port, Opts) ->
 
 quic_server(Port, Opts) ->
     {ok, L} = quicer:listen(Port, Opts),
-    spawn_link(fun() -> accepter_loop(L) end),
-    spawn_link(fun() -> accepter_loop(L) end),
+    %% A failed certificate check can keep an acceptor busy until timeout.
+    Acceptors = [spawn_link(fun() -> accepter_loop(L) end) || _ <- lists:seq(1, 8)],
     receive
         stop ->
+            lists:foreach(fun(Pid) -> unlink(Pid), exit(Pid, shutdown) end, Acceptors),
             quicer:close_listener(L),
             ok
     end.
@@ -55,6 +56,9 @@ server_conn_loop(Conn) ->
             %% Assertion
             {ok, false} = quicer:getopt(Stm, active),
             server_stream_loop(Conn, Stm);
+        {error, closed} ->
+            %% A client can reject the negotiated mode before opening a stream.
+            ok;
         {error, timeout} ->
             ct:pal("server accpet steam timeout ~n", []),
             ok
@@ -64,7 +68,10 @@ server_stream_loop(Conn, Stm) ->
     quicer:setopt(Stm, active, true),
     receive
         {quic, <<"ping">>, Stm, #{}} ->
-            quicer:send(Stm, <<"pong">>)
+            quicer:send(Stm, <<"pong">>);
+        {quic, <<16#10, _/binary>>, Stm, _} ->
+            %% Acknowledge an MQTT 3.1.1 CONNECT.
+            quicer:send(Stm, <<16#20, 2, 0, 0>>)
     end,
     receive
         %% graceful shutdown

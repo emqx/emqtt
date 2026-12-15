@@ -173,7 +173,8 @@ end_per_testcase(_TC, _Config) ->
     ok.
 
 init_per_group(quic, Config) ->
-    merge_config(Config, [{port, 14567}, {conn_fun, quic_connect}]);
+    SslOpts = emqtt_test_lib:setup_quic_listener("quic:default", ?config(priv_dir, Config)),
+    merge_config(Config, [{port, 14567}, {conn_fun, quic_connect}, {quic_opts, {SslOpts, []}}]);
 init_per_group(_, Config) ->
     case lists:keyfind(conn_fun, 1, Config) of
         false ->
@@ -182,6 +183,8 @@ init_per_group(_, Config) ->
             Config
     end.
 
+end_per_group(quic, _Config) ->
+    emqtt_test_lib:set_ssl_options("quic:default", #{});
 end_per_group(_, Config) ->
     Config.
 
@@ -210,32 +213,26 @@ t_props(_) ->
     ok = emqtt_props:validate(#{'Payload-Format-Indicator' => 0}).
 
 t_connect(Config) ->
+    %% GIVEN the broker endpoint for the current transport
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{port, Port}]),
-    {ok, _} = emqtt:ConnFun(C),
-    ct:pal("C is connected ~p", [C]),
-    ok= emqtt:disconnect(C),
-    {ok, C1} = emqtt:start_link([ {clean_start, true}
-                                , {port, Port}
-                                ]),
-    {ok, _} = emqtt:ConnFun(C1),
-    ct:pal("C1 is connected ~p", [C1]),
-    ok= emqtt:disconnect(C1),
-
-    {ok, C2} = emqtt:start_link(#{ clean_start => true
-                                 , port => Port
-                                 }
-                               ),
-    {ok, _} = emqtt:ConnFun(C2),
-    ct:pal("C2 is connected ~p", [C2]),
-    ok= emqtt:disconnect(C2).
+    lists:foreach(
+      fun(Opts) ->
+          %% WHEN the client starts with list or map options
+          {ok, C} = start(Config, Opts),
+          %% THEN it can connect and disconnect using the transport defaults.
+          {ok, _} = emqtt:ConnFun(C),
+          ok = emqtt:disconnect(C)
+      end,
+      [[{port, Port}],
+       [{clean_start, true}, {port, Port}],
+       #{clean_start => true, port => Port}]).
 
 t_connect_timeout(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     process_flag(trap_exit, true),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {connect_timeout, 1}]),
     F = fun(Sock, _) ->
                 C ! {inet_reply, Sock, ok},
@@ -255,7 +252,7 @@ t_reconnect_disabled(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     process_flag(trap_exit, true),
-    {ok, C} = emqtt:start_link([{port, Port}]),
+    {ok, C} = start(Config, [{port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     MRef = erlang:monitor(process, C),
     ok = emqtt_test_lib:stop_listeners(),
@@ -370,7 +367,7 @@ t_reconnect_enabled(Config) ->
     Port = ?config(port, Config),
     Topic = nth(1, ?TOPICS),
     process_flag(trap_exit, true),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {reconnect, true},
                                 {clean_start, false},
                                 {reconnect_timeout, 1}]), % 1 sec
@@ -391,7 +388,7 @@ t_reconnect_enabled(Config) ->
                                        end),
             ct:pal("Old client is reconnected"),
             {ok, _, [0]} = emqtt:subscribe(C, Topic),
-            {ok, C2} = emqtt:start_link([{port, Port}, {reconnect, true}, {clean_start, false}]),
+            {ok, C2} = start(Config, [{port, Port}, {reconnect, true}, {clean_start, false}]),
             [{Topic, #{qos := 0}}] = emqtt:subscriptions(C),
             {ok, _} = emqtt:ConnFun(C2),
             {ok, _} = emqtt:publish(C2, Topic, <<"t_reconnect_enabled">>, [{qos, 1}]),
@@ -439,7 +436,7 @@ retry_CONNECT_packet_send(SendError, Config) ->
         end,
     meck:expect(emqtt_sock, send, F),
     meck:expect(emqtt_quic, send, F),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {reconnect, true},
                                 {clean_start, false},
                                 {reconnect_timeout, 1}]), % 1 sec
@@ -471,7 +468,7 @@ t_reconnect_enabled_server_disconnect(Config) ->
     ClientId = atom_to_binary(?FUNCTION_NAME),
     Topic = ClientId,
     process_flag(trap_exit, true),
-    {ok, C} = emqtt:start_link([{clientid, ClientId},
+    {ok, C} = start(Config, [{clientid, ClientId},
                                 {port, Port},
                                 {reconnect, true},
                                 {clean_start, false},
@@ -496,7 +493,7 @@ t_reconnect_enabled_server_disconnect(Config) ->
         ct:fail("reconnected timeout")
     end,
     {ok, _, [0]} = emqtt:subscribe(C, Topic),
-    {ok, C2} = emqtt:start_link([{port, Port}, {reconnect, true}, {clean_start, false}]),
+    {ok, C2} = start(Config, [{port, Port}, {reconnect, true}, {clean_start, false}]),
     [{Topic, #{qos := 0}}] = emqtt:subscriptions(C),
     {ok, _} = emqtt:ConnFun(C2),
     {ok, _} = emqtt:publish(C2, Topic, <<"t_reconnect_enabled">>, [{qos, 1}]),
@@ -517,7 +514,7 @@ t_reconnect_stop(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     process_flag(trap_exit, true),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {reconnect, true},
                                 {clean_start, false},
                                 {reconnect_timeout, 1}]), % 1 sec
@@ -546,7 +543,7 @@ t_reconnect_reach_max_attempts(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     process_flag(trap_exit, true),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {reconnect, 2},
                                 {clean_start, false},
                                 {reconnect_timeout, 1}]), % 1 sec
@@ -632,7 +629,7 @@ t_subscribe(Config) ->
     Port = ?config(port, Config),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}, {port, Port}, {with_qoe_metrics, false}]),
+    {ok, C} = start(Config, [{clean_start, true}, {proto_ver, v5}, {port, Port}, {with_qoe_metrics, false}]),
     {ok, _} = emqtt:ConnFun(C),
 
     {ok, _, [0]} = emqtt:subscribe(C, Topic),
@@ -656,7 +653,7 @@ t_subscribe_qoe(Config) ->
     Port = ?config(port, Config),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}, {port, Port}, {with_qoe_metrics, true}]),
+    {ok, C} = start(Config, [{clean_start, true}, {proto_ver, v5}, {port, Port}, {with_qoe_metrics, true}]),
     {ok, _} = emqtt:ConnFun(C),
 
     {ok, _, [0]} = emqtt:subscribe(C, Topic),
@@ -721,7 +718,7 @@ t_publish(Config) ->
     Port = ?config(port, Config),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
 
     ok = emqtt:publish(C, Topic, <<"t_publish">>),
@@ -749,7 +746,7 @@ t_publish_reply_error(Config) ->
     process_flag(trap_exit, true),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
 
     %% reply closed
@@ -777,7 +774,7 @@ t_publish_process_monitor(Config) ->
     process_flag(trap_exit, true),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
 
     %% reply ok
@@ -924,7 +921,7 @@ t_publish_in_reconnect(Config) ->
     Port = ?config(port, Config),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {clean_start, false},
                                 {reconnect, true},
                                 {reconnect_timeout, 1}]), % 1 sec
@@ -969,7 +966,7 @@ t_drop_calls_on_reconnect(Config) ->
 
     %% Create a client with retry_calls_on_reconnect set to false
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{port, Port},
+    {ok, C} = start(Config, [{port, Port},
                                 {clean_start, false},
                                 {retry_calls_on_reconnect, false},
                                 {reconnect, true},
@@ -1006,7 +1003,7 @@ t_publish_async(Config) ->
     Port = ?config(port, Config),
 
     Topic = nth(1, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
 
     Parent = self(),
@@ -1034,7 +1031,7 @@ t_eval_callback_in_order(Config) ->
 
     process_flag(trap_exit, true),
 
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port},
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port},
                                 {retry_interval, 2}, {max_inflight, 2}]),
     {ok, _} = emqtt:ConnFun(C),
 
@@ -1081,7 +1078,7 @@ t_ack_inflight_and_shoot_cycle(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
 
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port},
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port},
                                 {retry_interval, 30}, {max_inflight, 2}]),
     {ok, _} = emqtt:ConnFun(C),
 
@@ -1178,7 +1175,7 @@ t_unsubscribe(Config) ->
     Topic2 = nth(2, ?TOPICS),
     Topic3 = nth(3, ?TOPICS),
     Topic4 = nth(4, ?TOPICS),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     {ok, _, [0,0,0,0]} = emqtt:subscribe(C, [{Topic1, 0}, {Topic2, 0}, {Topic3, 0}, {Topic4, 0}]),
 
@@ -1192,7 +1189,7 @@ t_unsubscribe(Config) ->
 t_ping(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     pong = emqtt:ping(C),
     ok = emqtt:disconnect(C).
@@ -1202,7 +1199,7 @@ t_disconnect_on_pingresp_timeout(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     ClientId = atom_to_binary(?FUNCTION_NAME),
-    {ok, C} = emqtt:start_link([
+    {ok, C} = start(Config, [
         {clean_start, true},
         {port, Port},
         {keepalive, 1},
@@ -1232,7 +1229,7 @@ t_reconnect_after_pingresp_timeout(Config) ->
     ClientId = atom_to_binary(?FUNCTION_NAME),
     %% The client reconnects after the frozen channel has woken and seen its connection
     %% closed, so the next connection is the only one the broker holds for this client
-    {ok, C} = emqtt:start_link([
+    {ok, C} = start(Config, [
         {clean_start, true},
         {port, Port},
         {keepalive, 1},
@@ -1259,7 +1256,7 @@ t_reconnect_after_pingresp_timeout(Config) ->
 t_puback(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     ok = emqtt:puback(C, 0),
     ok = emqtt:disconnect(C).
@@ -1267,7 +1264,7 @@ t_puback(Config) ->
 t_pubrec(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     ok = emqtt:pubrec(C, 0),
     ok = emqtt:disconnect(C).
@@ -1275,7 +1272,7 @@ t_pubrec(Config) ->
 t_pubrel(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     ok = emqtt:pubrel(C, 0),
     ok = emqtt:disconnect(C).
@@ -1283,7 +1280,7 @@ t_pubrel(Config) ->
 t_pubcomp(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     ok = emqtt:pubcomp(C, 0),
     ok = emqtt:disconnect(C).
@@ -1293,7 +1290,7 @@ t_subscriptions(Config) ->
     Port = ?config(port, Config),
     Topic = nth(1, ?TOPICS),
 
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
 
     [] = emqtt:subscriptions(C),
@@ -1306,7 +1303,7 @@ t_subscriptions(Config) ->
 t_info(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{name, test_info}, {clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{name, test_info}, {clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     [ ?assertEqual(test_info, Value) || {Key, Value} <- emqtt:info(C), Key =:= name],
     ok = emqtt:disconnect(C).
@@ -1314,27 +1311,29 @@ t_info(Config) ->
 t_stop(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     ok = emqtt:stop(C).
 
 t_pause_resume(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     ok = emqtt:pause(C),
     ok = emqtt:resume(C),
     ok = emqtt:disconnect(C).
 
 t_init(Config) ->
+    %% GIVEN the broker endpoint for the current transport
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C1} = emqtt:start_link([{name, test},
+    %% WHEN an MQTT 3.1 client enables encryption only for QUIC
+    {ok, C1} = start(Config, [{name, test},
                                  {owner, self()},
                                  {host, {127,0,0,1}},
                                  {port, Port},
-                                 {ssl, false},
+                                 {ssl, ConnFun =:= quic_connect},
                                  {ssl_opts, #{}},
                                  {clientid, <<"test">>},
                                  {clean_start, true},
@@ -1352,20 +1351,24 @@ t_init(Config) ->
                                  {other, ignore},
                                  {proto_ver, v3}]),
 
+    %% THEN the client can connect and disconnect with those options.
     {ok, _} = emqtt:ConnFun(C1),
     ok = emqtt:disconnect(C1),
 
-    {ok, C2} = emqtt:start_link([{proto_ver, v4},
+    %% WHEN an MQTT 3.1.1 client uses the hosts list and omits ssl
+    {ok, C2} = start(Config, [{proto_ver, v4},
                                  {msg_handler,undefined},
                                  {hosts, [{{127,0,0,1}, Port}]},
                                                 % {ws_path, "abcd"},
                                  {max_inflight, infinity},
                                  force_ping,
                                  auto_ack]),
+    %% THEN the transport defaults allow the connection.
     {ok, _} = emqtt:ConnFun(C2),
     ok = emqtt:disconnect(C2),
 
-    {ok, C3} = emqtt:start_link([{proto_ver, v5},
+    %% WHEN an MQTT 5 client also configures a Will
+    {ok, C3} = start(Config, [{proto_ver, v5},
                                  {port, Port},
                                  {hosts, [{{127,0,0,1}, Port}]},
                                  {will_topic, nth(3, ?TOPICS)},
@@ -1373,6 +1376,7 @@ t_init(Config) ->
                                  {will_qos, ?QOS_1},
                                  {will_retain, true},
                                  {will_props, #{}}]),
+    %% THEN the broker accepts the connection with the Will settings.
     {ok, _} = emqtt:ConnFun(C3),
     ok = emqtt:disconnect(C3).
 
@@ -1380,7 +1384,7 @@ t_init_external_secret(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     Secret = fun() -> <<"password">> end,
-    {ok, C} = emqtt:start_link([{host, {127,0,0,1}},
+    {ok, C} = start(Config, [{host, {127,0,0,1}},
                                 {port, Port},
                                 {clientid, <<"test">>},
                                 {username, <<"username">>},
@@ -1505,7 +1509,7 @@ t_waiting_for_connack(_) ->
 t_connected(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
     Clientid = gen_statem:call(C, clientid),
     [ ?assertMatch(Clientid, Value) || {Key, Value} <- emqtt:info(C), Key =:= clientid].
@@ -1515,7 +1519,7 @@ t_qos2_flow_autoack_never(Config) ->
     Port = ?config(port, Config),
     ClientId = atom_to_binary(?FUNCTION_NAME),
     Topic = nth(1, ?TOPICS),
-    {ok, C1} = emqtt:start_link([
+    {ok, C1} = start(Config, [
         {port, Port},
         {clientid, ClientId},
         {clean_start, true},
@@ -1540,7 +1544,7 @@ t_qos2_flow_autoack_never(Config) ->
     end,
     ok = emqtt:pubcomp(C1, PktId, ?RC_SUCCESS),
     ok = emqtt:disconnect(C1),
-    {ok, C2} = emqtt:start_link([
+    {ok, C2} = start(Config, [
         {port, Port},
         {clientid, ClientId},
         {clean_start, false},
@@ -1569,18 +1573,20 @@ t_code_change(_) ->
 t_reason_code_name(_) ->
     error('TODO').
 
-basic_test(Opts) ->
-    ConnFun = ?config(conn_fun, Opts),
-    Port = ?config(port, Opts),
+basic_test(Config) ->
+    %% GIVEN a client using the group's transport and MQTT version
+    ConnFun = ?config(conn_fun, Config),
     Topic = nth(1, ?TOPICS),
     ct:print("Basic test starting"),
-    {ok, C} = emqtt:start_link([{port, Port}| Opts]),
+    {ok, C} = emqtt:start_link(Config),
     {ok, _} = emqtt:ConnFun(C),
+    %% WHEN it upgrades its subscription to QoS 2 and publishes three messages
     {ok, _, [1]} = emqtt:subscribe(C, Topic, qos1),
     {ok, _, [2]} = emqtt:subscribe(C, Topic, qos2),
     {ok, _} = emqtt:publish(C, Topic, <<"qos 2">>, 2),
     {ok, _} = emqtt:publish(C, Topic, <<"qos 2">>, 2),
     {ok, _} = emqtt:publish(C, Topic, <<"qos 2">>, 2),
+    %% THEN it receives all three messages.
     ?assertEqual(3, length(receive_messages(3))),
     ok = emqtt:disconnect(C).
 
@@ -1613,7 +1619,7 @@ retry_interval_test(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
 
-    {ok, Pub} = emqtt:start_link([{clean_start, true}, {retry_interval, 2}, {port, Port}]),
+    {ok, Pub} = start(Config, [{clean_start, true}, {retry_interval, 2}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(Pub),
 
     CRef = counters:new(1, [atomics]),
@@ -1644,13 +1650,13 @@ retry_interval_test(Config) ->
 will_message_test(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
-    {ok, C1} = emqtt:start_link([{clean_start, true}, {port, Port},
+    {ok, C1} = start(Config, [{clean_start, true}, {port, Port},
                                  {will_topic, nth(3, ?TOPICS)},
                                  {will_payload, <<"client disconnected">>},
                                  {keepalive, 2}]),
     {ok, _} = emqtt:ConnFun(C1),
 
-    {ok, C2} = emqtt:start_link([{port, Port}]),
+    {ok, C2} = start(Config, [{port, Port}]),
     {ok, _} = emqtt:ConnFun(C2),
 
     {ok, _, [2]} = emqtt:subscribe(C2, nth(3, ?TOPICS), 2),
@@ -1668,7 +1674,7 @@ will_retain_message_test(Config) ->
     Topic = nth(3, ?TOPICS),
     clean_retained(Topic),
 
-    {ok, C1} = emqtt:start_link([{clean_start, true}, {port, Port},
+    {ok, C1} = start(Config, [{clean_start, true}, {port, Port},
                                  {will_topic, Topic},
                                  {will_payload, <<"will_retain_message_test">>},
                                  {will_qos, ?QOS_1},
@@ -1677,14 +1683,14 @@ will_retain_message_test(Config) ->
                                  {keepalive, 2}]),
     {ok, _} = emqtt:ConnFun(C1),
 
-    {ok, C2} = emqtt:start_link([{port, Port}]),
+    {ok, C2} = start(Config, [{port, Port}]),
     {ok, _} = emqtt:ConnFun(C2),
     {ok, _, [2]} = emqtt:subscribe(C2, Topic, 2),
     timer:sleep(5),
     [?assertMatch( #{qos := 1, retain := false, topic := Topic} ,Msg1) || Msg1 <- receive_messages(1)],
     ok = emqtt:disconnect(C2),
 
-    {ok, C3} = emqtt:start_link([{port, Port}]),
+    {ok, C3} = start(Config, [{port, Port}]),
     {ok, _} = emqtt:ConnFun(C3),
     {ok, _, [2]} = emqtt:subscribe(C3, Topic, 2),
     timer:sleep(5),
@@ -1693,7 +1699,7 @@ will_retain_message_test(Config) ->
 
     %% The broker publishes the will message after it sees C1 go away. Wait
     %% for it, or it can be retained after the clean up below.
-    {ok, C4} = emqtt:start_link([{port, Port}]),
+    {ok, C4} = start(Config, [{port, Port}]),
     {ok, _} = emqtt:ConnFun(C4),
     {ok, _, [2]} = emqtt:subscribe(C4, Topic, 2),
     ok = emqtt:stop(C1),
@@ -1712,12 +1718,12 @@ offline_message_queueing_test(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
 
-    {ok, C1} = emqtt:start_link([{clean_start, false}, {clientid, <<"c1">>}, {port, Port}]),
+    {ok, C1} = start(Config, [{clean_start, false}, {clientid, <<"c1">>}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C1),
 
     {ok, _, [2]} = emqtt:subscribe(C1, nth(6, ?WILD_TOPICS), 2),
     ok = emqtt:disconnect(C1),
-    {ok, C2} = emqtt:start_link([{clean_start, true}, {clientid, <<"c2">>}, {port, Port}]),
+    {ok, C2} = start(Config, [{clean_start, true}, {clientid, <<"c2">>}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C2),
 
     ok = emqtt:publish(C2, nth(2, ?TOPICS), <<"qos 0">>, 0),
@@ -1725,7 +1731,7 @@ offline_message_queueing_test(Config) ->
     {ok, _} = emqtt:publish(C2, nth(4, ?TOPICS), <<"qos 2">>, 2),
     timer:sleep(10),
     emqtt:disconnect(C2),
-    {ok, C3} = emqtt:start_link([{clean_start, false}, {clientid, <<"c1">>}, {port, Port}]),
+    {ok, C3} = start(Config, [{clean_start, false}, {clientid, <<"c1">>}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C3),
 
     timer:sleep(10),
@@ -1736,7 +1742,7 @@ overlapping_subscriptions_test(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
 
-    {ok, C} = emqtt:start_link([{port, Port}]),
+    {ok, C} = start(Config, [{port, Port}]),
     {ok, _} = emqtt:ConnFun(C),
 
     {ok, _, [2, 1]} = emqtt:subscribe(C, [{nth(7, ?WILD_TOPICS), 2},
@@ -1763,7 +1769,7 @@ redelivery_on_reconnect_test(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
 
-    {ok, C1} = emqtt:start_link([{clean_start, false}, {clientid, <<"c">>}, {port, Port}]),
+    {ok, C1} = start(Config, [{clean_start, false}, {clientid, <<"c">>}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C1),
 
     {ok, _, [2]} = emqtt:subscribe(C1, nth(7, ?WILD_TOPICS), 2),
@@ -1776,7 +1782,7 @@ redelivery_on_reconnect_test(Config) ->
     timer:sleep(10),
     ok = emqtt:disconnect(C1),
     ?assertEqual(0, length(receive_messages(2))),
-    {ok, C2} = emqtt:start_link([{clean_start, false}, {clientid, <<"c">>}, {port, Port}]),
+    {ok, C2} = start(Config, [{clean_start, false}, {clientid, <<"c">>}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(C2),
 
     timer:sleep(10),
@@ -1788,7 +1794,7 @@ dollar_topics_test(Config) ->
     Port = ?config(port, Config),
 
     ct:print("$ topics test starting"),
-    {ok, C} = emqtt:start_link([{clean_start, true}, {port, Port},
+    {ok, C} = start(Config, [{clean_start, true}, {port, Port},
                                       {keepalive, 0}]),
     {ok, _} = emqtt:ConnFun(C),
 
@@ -1810,13 +1816,13 @@ retain_as_publish_test(Config) ->
 
     clean_retained(Topic),
 
-    {ok, Pub} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}, {port, Port}]),
+    {ok, Pub} = start(Config, [{clean_start, true}, {proto_ver, v5}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(Pub),
 
-    {ok, Sub1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}, {port, Port}]),
+    {ok, Sub1} = start(Config, [{clean_start, true}, {proto_ver, v5}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(Sub1),
 
-    {ok, Sub2} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}, {port, Port}]),
+    {ok, Sub2} = start(Config, [{clean_start, true}, {proto_ver, v5}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(Sub2),
 
     %% Subscribe before the PUBLISH: a retained message sent on subscription
@@ -1841,12 +1847,12 @@ t_active_default_recv(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Port = ?config(port, Config),
     Topic = atom_to_binary(?FUNCTION_NAME),
-    {ok, Sub} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, Sub} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(Sub),
     SockOpts = proplists:get_value(sock_opts, emqtt:info(Sub)),
     ?assertEqual(once, proplists:get_value(active, SockOpts, once)),
     {ok, _, _} = emqtt:subscribe(Sub, Topic, ?QOS_0),
-    {ok, Pub} = emqtt:start_link([{clean_start, true}, {port, Port}]),
+    {ok, Pub} = start(Config, [{clean_start, true}, {port, Port}]),
     {ok, _} = emqtt:ConnFun(Pub),
     N = 5,
     lists:foreach(
@@ -2032,3 +2038,14 @@ unused_port() ->
     {ok, Port} = inet:port(LSock),
     ok = gen_tcp:close(LSock),
     Port.
+
+%% Keep the test CA separate from any ssl_opts supplied by the test case.
+start(Config, Opts) ->
+    case proplists:get_value(quic_opts, Config) of
+        undefined ->
+            emqtt:start_link(Opts);
+        QuicOpts when is_map(Opts) ->
+            emqtt:start_link(Opts#{quic_opts => QuicOpts});
+        QuicOpts ->
+            emqtt:start_link([{quic_opts, QuicOpts} | Opts])
+    end.
