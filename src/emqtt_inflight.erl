@@ -114,7 +114,7 @@ limit(Limit, Inflight = #{max_inflight := {MI, _LimitWas}}) ->
 limit(Limit, Inflight = #{max_inflight := MI}) ->
     Inflight#{max_inflight := {MI, Limit}}.
 
--spec(capacity(inflight()) -> integer()).
+-spec(capacity(inflight()) -> integer() | infinity).
 capacity(#{max_inflight := MI, sent := Sent}) ->
     capacity(MI, Sent).
 
