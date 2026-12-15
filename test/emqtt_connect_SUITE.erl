@@ -69,32 +69,49 @@ end_per_suite(_Config) ->
     ok.
 
 init_per_group(ip4, Config) ->
-    [{ip_type, ip4} | Config];
+    [{ip_type, ip4}, {listener, default} | Config];
 %% The broker has the `mqtt_ip6' listeners at the IPv6 ports of ?PORTS,
 %% see `scripts/ct-broker.sh'.
 init_per_group(ip6, Config) ->
     [{ip_type, ip6}, {listener, mqtt_ip6} | Config];
 init_per_group(tcp, Config) ->
-    [{conn_fun, connect}, {transport, tcp} | Config];
+    init_transport(tcp, connect, Config);
 init_per_group(ws, Config) ->
-    [{conn_fun, ws_connect}, {transport, ws} | Config];
+    init_transport(ws, ws_connect, Config);
 init_per_group(quic, Config) ->
-    [{conn_fun, quic_connect}, {transport, quic} | Config].
+    init_transport(quic, quic_connect, Config).
 
+init_transport(Transport, ConnFun, Config) ->
+    ListenerId = atom_to_list(Transport) ++ ":" ++ atom_to_list(?config(listener, Config)),
+    {Port, Opts} = maps:get({?config(ip_type, Config), ConnFun}, ?PORTS),
+    ClientOpts = case Transport of
+                     quic ->
+                         SslOpts = emqtt_test_lib:setup_quic_listener(ListenerId, ?config(priv_dir, Config)),
+                         [{ssl_opts, SslOpts} | Opts];
+                     _ ->
+                         Opts
+                 end,
+    [{conn_fun, ConnFun}, {listener_id, ListenerId}, {port, Port}, {client_opts, ClientOpts} | Config].
+
+end_per_group(quic, Config) ->
+    emqtt_test_lib:set_ssl_options(?config(listener_id, Config), #{});
 end_per_group(_, Config) ->
     Config.
 
 t_connect(Config) ->
-    IpType = ?config(ip_type, Config),
+    %% GIVEN the host formats supported by this listener
     ConnFun = ?config(conn_fun, Config),
-    Hosts = ?config(IpType, ?HOSTS),
-    {Port, Opts} = maps:get({IpType, ConnFun}, ?PORTS),
+    Hosts = ?config(?config(ip_type, Config), ?HOSTS),
+    Port = ?config(port, Config),
+    Opts = ?config(client_opts, Config),
     lists:foreach(
       fun(Host) ->
+        %% WHEN a client connects using this host format
         ct:pal("Connecting to ~p at port ~p via ~p", [Host, Port, ConnFun]),
         {ok, C} = emqtt:start_link([{host, Host}, {port, Port}] ++ Opts),
         {ok, _} = emqtt:ConnFun(C),
         ct:pal("Connected to ~p at port ~p via ~p", [Host, Port, ConnFun]),
+        %% THEN it can ping the broker and stays connected.
         pong = emqtt:ping(C),
         connected = emqtt:status(C),
         ok = emqtt:disconnect(C)
@@ -102,12 +119,12 @@ t_connect(Config) ->
       Hosts).
 
 t_reconnect(Config) ->
-    %% Outermost group defines listener name:
-    ListenerName = lists:last([default] ++ [L || {listener, L} <- Config]),
-    ListenerId = atom_to_list(?config(transport, Config)) ++ ":" ++ atom_to_list(ListenerName),
+    %% GIVEN a client connected to this group's listener with retries enabled
+    ListenerId = ?config(listener_id, Config),
     ConnFun = ?config(conn_fun, Config),
-    [Host | _] = ?config(ip4, ?HOSTS),
-    {Port, Opts} = maps:get({ip4, ConnFun}, ?PORTS),
+    [Host | _] = ?config(?config(ip_type, Config), ?HOSTS),
+    Port = ?config(port, Config),
+    Opts = ?config(client_opts, Config),
     ct:pal("Connecting to ~p at port ~p via ~p", [Host, Port, ConnFun]),
     {ok, C} = emqtt:start_link([{host, Host},
                                 {port, Port},
@@ -115,7 +132,9 @@ t_reconnect(Config) ->
                                 {reconnect_timeout, 1}] ++ Opts),
     {ok, _} = emqtt:ConnFun(C),
     ct:pal("Connected to ~p at port ~p via ~p", [Host, Port, ConnFun]),
+    %% WHEN that listener restarts
     ok = emqtt_test_lib:restart_listener(ListenerId),
+    %% THEN the client can ping the broker again.
     pong = emqtt:ping(C),
     connected = emqtt:status(C),
     ct:pal("Reconnected to ~p at port ~p via ~p", [Host, Port, ConnFun]),

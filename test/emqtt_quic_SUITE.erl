@@ -34,6 +34,11 @@ all() ->
      {group, shutdown},
      t_quic_sock,
      t_quic_sock_fail,
+     t_quic_security,
+     t_quic_security_errors,
+     t_quic_unencrypted_refused,
+     t_quic_unencrypted_resume,
+     t_quic_unencrypted_reconnect,
      t_0_rtt,
      t_0_rtt_fail,
      t_ssl_keylogfile_dump
@@ -101,16 +106,16 @@ groups() ->
     ].
 
 init_per_suite(Config) ->
-    DataDir = filename:join([test_dir(Config), "certs"]),
-    emqtt_test_lib:gen_ca(DataDir, "quic_ca"),
-    emqtt_test_lib:gen_host_cert("quic", "quic_ca", DataDir),
+    DataDir = ?config(priv_dir, Config),
     UdpPort = 14567,
     ok = emqtt_test_lib:ensure_broker(),
     {ok, _} = application:ensure_all_started(quicer),
-    [{port, UdpPort}, {pub_qos, 0}, {sub_qos, 0} | Config].
+    SslOpts = emqtt_test_lib:setup_quic_listener("quic:default", DataDir),
+    [{host, "localhost"}, {port, UdpPort}, {ssl_opts, SslOpts},
+     {quic_cert_dir, DataDir}, {pub_qos, 0}, {sub_qos, 0} | Config].
 
 end_per_suite(_) ->
-    ok.
+    emqtt_test_lib:set_ssl_options("quic:default", #{}).
 
 init_per_group(pub_qos0, Config) ->
     [{pub_qos, 0} | Config];
@@ -145,21 +150,16 @@ end_per_group(_, Config) ->
     Config.
 
 t_quic_sock(Config) ->
+    %% GIVEN a QUIC echo server with a certificate issued by the test CA
     Port = 4567,
-    SslOpts = [ {certfile, certfile(Config)}
-              , {keyfile,  keyfile(Config)}
-              , {idle_timeout_ms, 10000}
-              , {server_resumption_level, 2} % QUIC_SERVER_RESUME_AND_ZERORTT
-              , {peer_bidi_stream_count, 10}
-              , {alpn, ["mqtt"]}
-              ],
-    process_flag(trap_exit, true),
-    Server = quic_server:start_link(Port, SslOpts),
-    timer:sleep(500),
+    Server = start_listener(Port, Config, [{server_resumption_level, 2}]),
+
+    %% WHEN the client connects with that CA and the default verification policy
     {ok, Sock} = emqtt_quic:connect("localhost",
                                     Port,
-                                    [{alpn, ["mqtt"]}, {active, false}],
+                                    [trust_ca(Config), {alpn, ["mqtt"]}, {active, false}],
                                     3000),
+    %% THEN the client can exchange data and close the connection.
     send_and_recv_with(Sock),
     ok = emqtt_quic:close(Sock),
     quic_server:stop(Server).
@@ -182,21 +182,160 @@ t_quic_sock_fail(_Config) ->
             ct:fail("unexpected return ~p", [Other])
     end.
 
-t_0_rtt(Config) ->
-    Port = 4568,
-    SslOpts = [ {certfile, certfile(Config)}
-              , {keyfile,  keyfile(Config)}
-              , {idle_timeout_ms, 10000}
-              , {server_resumption_level, 2} % QUIC_SERVER_RESUME_AND_ZERORTT
-              , {peer_bidi_stream_count, 10}
-              , {alpn, ["mqtt"]}
-              ],
+t_quic_security(Config) ->
+    %% GIVEN a listener that allows both encrypted and unencrypted 1-RTT traffic
+    Port = 4570,
+    Server = start_listener(Port, Config, [{allow_insecure, true}]),
+    try
+        Base = [{host, "localhost"}, {port, Port}],
+        lists:foreach(
+          fun({Opts, Disabled}) ->
+              %% WHEN the client connects without trusting the issuing CA
+              {ok, Untrusted} = emqtt:start_link(Opts ++ Base),
+              %% THEN verify_peer rejects the certificate in every encryption mode.
+              {error, {transport_down, #{status := Status}}} = emqtt:quic_connect(Untrusted),
+              ?assert(lists:member(Status, [bad_certificate, cert_untrusted_root])),
+
+              %% WHEN the same options are used with the issuing CA
+              {ok, Client} = emqtt:start_link(Opts ++ [trust_ca(Config) | Base]),
+              {ok, _} = emqtt:quic_connect(Client),
+              %% THEN the negotiated 1-RTT mode matches the client's request.
+              {quic, Conn, _} = proplists:get_value(socket, emqtt:info(Client)),
+              ?assertEqual({ok, Disabled}, quicer:getopt(Conn, disable_1rtt_encryption)),
+              ok = emqtt:disconnect(Client)
+          end,
+          [{[], false},
+           {[{ssl, true}], false},
+           {[{ssl, false}], true},
+           {[{quic_opts, {[{disable_1rtt_encryption, true}], []}}], true}])
+    after
+        quic_server:stop(Server)
+    end.
+
+t_quic_security_errors(_Config) ->
     process_flag(trap_exit, true),
-    Server = quic_server:start_link(Port, SslOpts),
+
+    %% GIVEN a misspelled verification mode in ssl_opts
+    BadVerify = {verify, verify_peeer},
+    %% WHEN quic_opts supplies a valid override
+    {ok, Bad} = emqtt:start_link(#{ssl_opts => [BadVerify],
+                                   quic_opts => {[{verify, peer}], []}}),
+    %% THEN validation catches the typo before merging the options.
+    ?assertEqual({error, {invalid_option, BadVerify}}, emqtt:quic_connect(Bad)),
+
+    %% WHEN a map supplies a boolean verification mode
+    {ok, BadMap} = emqtt:start_link(#{quic_opts => {#{verify => false}, #{}}}),
+    %% THEN the client rejects the invalid mode before connecting.
+    ?assertEqual({error, {invalid_option, {verify, false}}}, emqtt:quic_connect(BadMap)),
+
+    lists:foreach(
+      fun(Ssl) ->
+          %% WHEN ssl and disable_1rtt_encryption request opposite modes
+          {ok, C} = emqtt:start_link([{ssl, Ssl},
+                                      {quic_opts, {[{disable_1rtt_encryption, Ssl}], []}}]),
+          %% THEN the error identifies both conflicting options.
+          ?assertEqual({error, {conflicting_options, ssl, disable_1rtt_encryption}},
+                       emqtt:quic_connect(C))
+      end, [true, false]),
+
+    %% GIVEN a client that must confirm unencrypted 1-RTT before sending MQTT data
+    {ok, Split} = emqtt:start_link(#{ssl => false}),
+    %% WHEN the caller preopens a connection or supplies an existing handle
+    %% THEN both paths reject the combination.
+    Unsupported = {error, {unsupported, disable_1rtt_encryption_with_handle}},
+    ?assertEqual(Unsupported, emqtt:open_quic_connection(Split)),
+    ?assertEqual(Unsupported, emqtt_quic:connect("localhost", 4570,
+                                                [{ssl, false}, {handle, make_ref()}], 3000)).
+
+t_quic_unencrypted_refused(Config) ->
+    %% GIVEN a trusted listener that requires 1-RTT encryption
+    Port = 4571,
+    Server = start_listener(Port, Config, []),
+    try
+        %% WHEN the client explicitly requests unencrypted traffic
+        {ok, Client} = emqtt:start_link([{host, "localhost"}, {port, Port},
+                                         {ssl, false}, trust_ca(Config)]),
+        %% THEN the client reports that the listener declined the request.
+        ?assertEqual({error, {not_negotiated, disable_1rtt_encryption}},
+                     emqtt:quic_connect(Client))
+    after
+        quic_server:stop(Server)
+    end.
+
+t_quic_unencrypted_resume(Config) ->
+    %% GIVEN a session ticket from a connection with 1-RTT encryption disabled
+    Port = 4572,
+    Server = start_listener(Port, Config, [{allow_insecure, true}, {server_resumption_level, 2}]),
+    Opts = [{ssl, false}, trust_ca(Config)],
+    try
+        {ok, {quic, Conn, _} = Sock} = emqtt_quic:connect("localhost", Port, Opts, 3000),
+        send_and_recv_with(Sock),
+        Ticket = receive {quic, nst_received, Conn, T} -> T end,
+        ok = emqtt_quic:close(Sock),
+
+        %% WHEN the client presents the ticket and requests the same mode
+        {ok, {quic, Conn2, _} = Sock2} =
+            emqtt_quic:connect("localhost", Port, [{nst, Ticket} | Opts], 3000),
+        %% THEN the new connection carries unencrypted 1-RTT traffic.
+        send_and_recv_with(Sock2),
+        ?assertEqual({ok, true}, quicer:getopt(Conn2, disable_1rtt_encryption)),
+        %% The synchronous connect must have consumed the handshake event.
+        receive
+            {quic, connected, Conn2, _} -> ct:fail(unchecked_async_handshake)
+        after 0 ->
+            ok
+        end,
+        ok = emqtt_quic:close(Sock2)
+    after
+        quic_server:stop(Server)
+    end.
+
+t_quic_unencrypted_reconnect(Config) ->
+    %% GIVEN an unencrypted connection with one automatic reconnect attempt
+    Port = 4573,
+    Server = start_listener(Port, Config, [{allow_insecure, true}]),
+    try
+        {ok, Client} = emqtt:start_link([{host, "localhost"}, {port, Port},
+                                         {ssl, false}, trust_ca(Config),
+                                         {reconnect, 1}, {reconnect_timeout, 1}]),
+        {ok, _} = emqtt:quic_connect(Client),
+        {quic, Conn, _} = proplists:get_value(socket, emqtt:info(Client)),
+
+        %% WHEN the client receives a connection closure notification
+        Client ! {quic_closed, Conn},
+        %% THEN it reconnects on a new handle with 1-RTT encryption still disabled.
+        receive
+            {connected, _} -> ok;
+            {'EXIT', Client, Reason} -> ct:fail({reconnect_failed, Reason})
+        after 5000 ->
+            ct:fail(reconnect_timeout)
+        end,
+        {quic, NewConn, _} = proplists:get_value(socket, emqtt:info(Client)),
+        ?assertNotEqual(Conn, NewConn),
+        ?assertEqual({ok, true}, quicer:getopt(NewConn, disable_1rtt_encryption)),
+        ok = emqtt:disconnect(Client)
+    after
+        quic_server:stop(Server)
+    end.
+
+start_listener(Port, Config, Opts) ->
+    process_flag(trap_exit, true),
+    Server = quic_server:start_link(Port, [{certfile, certfile(Config)}, {keyfile, keyfile(Config)},
+                                          {idle_timeout_ms, 10000}, {peer_bidi_stream_count, 10},
+                                          {alpn, ["mqtt"]} | Opts]),
     timer:sleep(500),
+    Server.
+
+trust_ca(Config) ->
+    {ssl_opts, ?config(ssl_opts, Config)}.
+
+t_0_rtt(Config) ->
+    %% GIVEN a trusted listener that issues session tickets
+    Port = 4568,
+    Server = start_listener(Port, Config, [{server_resumption_level, 2}]),
     {ok, {quic, Conn, _Stream} = Sock} = emqtt_quic:connect("localhost",
                                                           Port,
-                                                          [ {alpn, ["mqtt"]}, {active, false}
+                                                          [ trust_ca(Config), {alpn, ["mqtt"]}, {active, false}
                                                           , {quic_event_mask, 1}
                                                           ],
                                                           3000),
@@ -206,45 +345,41 @@ t_0_rtt(Config) ->
               {quic, nst_received, Conn, Ticket} ->
                   Ticket
           end,
+    %% WHEN the client reconnects with the ticket from the first connection
     {ok, Sock2} = emqtt_quic:connect("localhost",
                                      Port,
-                                     [{alpn, ["mqtt"]}, {active, false},
+                                     [trust_ca(Config), {alpn, ["mqtt"]}, {active, false},
                                       {nst, NST}
                                      ],
                                      3000),
+    %% THEN the client can exchange data on the new connection.
     send_and_recv_with(Sock2),
     ok = emqtt_quic:close(Sock2),
     quic_server:stop(Server).
 
 t_0_rtt_fail(Config) ->
+    %% GIVEN a session ticket issued by a trusted listener
     Port = 4569,
-    SslOpts = [ {certfile, certfile(Config)}
-              , {keyfile,  keyfile(Config)}
-              , {idle_timeout_ms, 10000}
-              , {server_resumption_level, 2} % QUIC_SERVER_RESUME_AND_ZERORTT
-              , {peer_bidi_stream_count, 10}
-              , {alpn, ["mqtt"]}
-              ],
-    process_flag(trap_exit, true),
-    Server = quic_server:start_link(Port, SslOpts),
-    timer:sleep(500),
+    Server = start_listener(Port, Config, [{server_resumption_level, 2}]),
     {ok, {quic, Conn, _Stream} = Sock} = emqtt_quic:connect("localhost",
                                                           Port,
-                                                          [ {alpn, ["mqtt"]}, {active, false}
+                                                          [ trust_ca(Config), {alpn, ["mqtt"]}, {active, false}
                                                           , {quic_event_mask, 1}
                                                           ],
                                                           3000),
     send_and_recv_with(Sock),
     ok = emqtt_quic:close(Sock),
+    %% WHEN the client removes the first two bytes and tries to reuse the ticket
     << _Head:16, Left/binary>> = receive
                                     {quic, nst_received, Conn, Ticket} when is_binary(Ticket) ->
                                         Ticket
                                 end,
 
+    %% THEN the QUIC transport rejects the truncated ticket.
     Error = {error, invalid_parameter},
     Error = emqtt_quic:connect("localhost",
                                Port,
-                               [{alpn, ["mqtt"]}, {active, false},
+                               [trust_ca(Config), {alpn, ["mqtt"]}, {active, false},
                                 {nst, Left}
                                ],
                                3000),
@@ -966,13 +1101,10 @@ send_and_recv_with(Sock) ->
 
 
 certfile(Config) ->
-    filename:join([test_dir(Config), "certs", "quic.pem"]).
+    filename:join(?config(quic_cert_dir, Config), "localhost.pem").
 
 keyfile(Config) ->
-    filename:join([test_dir(Config), "certs", "quic.key"]).
-
-test_dir(Config) ->
-    filename:dirname(filename:dirname(proplists:get_value(data_dir, Config))).
+    filename:join(?config(quic_cert_dir, Config), "localhost.key").
 
 
 recv_pub(Count) ->

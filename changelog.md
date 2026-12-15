@@ -1,3 +1,10 @@
+# 1.16.3
+
+- QUIC now defaults to `verify_peer` in the Erlang API and CLI. Configure a CA
+  for private brokers. Omit `ssl` or set it to `true` for encrypted traffic.
+  Explicit `{ssl, false}` now requires unencrypted 1-RTT traffic for unencrypted
+  and fails if the listener declines. See [QUIC security](README.md#quic-security).
+
 # 1.16.2
 
 - fix: reset the keepalive state when reconnecting. A connection lost with a

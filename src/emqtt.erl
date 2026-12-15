@@ -822,24 +822,10 @@ init([{tcp_opts, TcpOpts} | Opts], State = #state{sock_opts = SockOpts}) ->
     init(Opts, State#state{sock_opts = merge_opts(SockOpts, TcpOpts)});
 init([{quic_opts, {_ConnOpts, _StreamOpts}} = QuicOpts | Opts], State = #state{sock_opts = SockOpts}) ->
     init(Opts, State#state{sock_opts = merge_opts(SockOpts, [QuicOpts])});
-init([{ssl, EnableSsl} | Opts], State) ->
-    case lists:keytake(ssl_opts, 1, Opts) of
-        {value, SslOpts, WithOutSslOpts} ->
-            init([SslOpts, {ssl, EnableSsl}| WithOutSslOpts], State);
-        false ->
-            init([{ssl_opts, []}, {ssl, EnableSsl}| Opts], State)
-    end;
-init([{ssl_opts, SslOpts} | Opts], State = #state{sock_opts = SockOpts}) ->
-    case lists:keytake(ssl, 1, Opts) of
-        {value, {ssl, true}, WithOutEnableSsl} ->
-            ok = ssl:start(),
-            SockOpts1 = merge_opts(SockOpts, [{ssl_opts, SslOpts}]),
-            init(WithOutEnableSsl, State#state{sock_opts = SockOpts1});
-        {value, {ssl, false}, WithOutEnableSsl} ->
-            init(WithOutEnableSsl, State);
-        false ->
-            init(Opts, State)
-    end;
+init([{ssl, Enable} | Opts], State = #state{extra = Extra}) when is_boolean(Enable) ->
+    init(Opts, State#state{extra = Extra#{ssl => Enable}});
+init([{ssl_opts, SslOpts} | Opts], State = #state{extra = Extra}) ->
+    init(Opts, State#state{extra = Extra#{ssl_opts => SslOpts}});
 init([{ws_path, Path} | Opts], State = #state{sock_opts = SockOpts}) ->
     init(Opts, State#state{sock_opts = [{ws_path, Path}|SockOpts]});
 init([{ws_transport_options, TransportOptions} | Opts], State = #state{sock_opts = SockOpts}) ->
@@ -983,8 +969,20 @@ merge_opts(Defaults, Options) ->
           lists:usort([Opt | Acc])
       end, Defaults, Options).
 
+%% The transport is chosen after start_link. Only explicit SSL enables TLS
+%% on TCP, while QUIC needs the handshake options even with ssl=false.
+check_options(State = #state{extra = #{ssl := true} = Extra, sock_opts = SockOpts}) ->
+    ok = ssl:start(),
+    SslOpts = maps:get(ssl_opts, Extra, []),
+    State#state{sock_opts = merge_opts(SockOpts, [{ssl_opts, SslOpts}]),
+                extra = maps:remove(ssl_opts, Extra)};
 check_options(State) ->
     State.
+
+connect_opts(emqtt_quic, #state{extra = Extra, sock_opts = SockOpts}) ->
+    maps:to_list(maps:with([ssl, ssl_opts], Extra)) ++ SockOpts;
+connect_opts(_, #state{sock_opts = SockOpts}) ->
+    SockOpts.
 
 callback_mode() -> state_functions.
 
@@ -1002,7 +1000,7 @@ initialized({call, From}, {connect, ConnMod}, State) ->
             shutdown_reply(Reason, From, {error, Reason})
     end;
 initialized({call, From}, {open_connection, emqtt_quic}, #state{sock_opts = SockOpts} = State) ->
-    case emqtt_quic:open_connection() of
+    case emqtt_quic:open_connection(connect_opts(emqtt_quic, State)) of
         {ok, Conn} ->
             State1 = State#state{
                        conn_mod = emqtt_quic,
@@ -1036,11 +1034,11 @@ initialized(EventType, EventContent, State) ->
     handle_event(EventType, EventContent, initialized, State).
 
 do_connect(ConnMod, #state{pending_calls = Pendings,
-                           sock_opts = SockOpts,
                            connect_timeout = Timeout,
                            qoe = IsQoE
                           } = State) ->
     State0 = maybe_init_quic_state(ConnMod, State),
+    SockOpts = connect_opts(ConnMod, State0),
     IsUsingQuicHandle = proplists:is_defined(handle, SockOpts),
     IsQoE =/= false andalso put(qoe, IsQoE),
     case sock_connect(ConnMod, hosts(State0), SockOpts, Timeout) of

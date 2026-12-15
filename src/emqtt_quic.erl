@@ -29,6 +29,7 @@
         , recv/2
         , close/1
         , open_connection/0
+        , open_connection/1
         ]).
 
 -export([ setopts/2
@@ -110,25 +111,36 @@ handle_info({quic, Event, Stream, Props}, StateName, #{quic_stream_cb := StreamC
 open_connection() ->
     quicer:open_connection().
 
+%% The split API can queue CONNECT and PUBLISH before the handshake.
+open_connection(Opts) ->
+    case from_sockopts(Opts) of
+        {ok, #{disable_1rtt_encryption := true}, _} ->
+            {error, {unsupported, disable_1rtt_encryption_with_handle}};
+        {ok, _, _} ->
+            open_connection();
+        {error, _} = Error ->
+            Error
+    end.
+
 connect(Host, Port, Opts, Timeout) ->
-    {ConnOpts, StreamOpts} = from_sockopts(Opts),
-    case maps:is_key(nst, ConnOpts) of
-        true -> do_0rtt_connect(Host, Port, ConnOpts, StreamOpts);
-        false -> do_1rtt_connect(Host, Port, ConnOpts, StreamOpts, Timeout)
+    case from_sockopts(Opts) of
+        {ok, #{disable_1rtt_encryption := true, handle := _}, _} ->
+            {error, {unsupported, disable_1rtt_encryption_with_handle}};
+        {ok, #{disable_1rtt_encryption := true} = ConnOpts, StreamOpts} ->
+            %% Keep any resumption ticket, but wait for the negotiated mode.
+            do_1rtt_connect(Host, Port, ConnOpts, StreamOpts, Timeout);
+        {ok, #{nst := _} = ConnOpts, StreamOpts} ->
+            do_0rtt_connect(Host, Port, ConnOpts, StreamOpts);
+        {ok, ConnOpts, StreamOpts} ->
+            do_1rtt_connect(Host, Port, ConnOpts, StreamOpts, Timeout);
+        {error, _} = Error ->
+            Error
     end.
 
 do_0rtt_connect(Host, Port, ConnOpts, StreamOpts) ->
-    IsConnOpened = maps:is_key(handle, ConnOpts),
     case quicer:async_connect(Host, Port, ConnOpts) of
-        {ok, Conn} when not IsConnOpened ->
-            case quicer:start_stream(Conn, StreamOpts) of
-                {ok, Stream} ->
-                    {ok, {quic, Conn, Stream}};
-                {error, Type, Info} ->
-                    {error, {Type, Info}};
-                Error ->
-                    Error
-            end;
+        {ok, Conn} when not is_map_key(handle, ConnOpts) ->
+            start_stream(Conn, StreamOpts);
         {ok, _Conn} ->
             skip;
         {error, _} = Error ->
@@ -136,15 +148,12 @@ do_0rtt_connect(Host, Port, ConnOpts, StreamOpts) ->
     end.
 
 do_1rtt_connect(Host, Port, ConnOpts, StreamOpts, Timeout) ->
-    IsConnOpened = maps:is_key(handle, ConnOpts),
     case quicer:connect(Host, Port, ConnOpts, Timeout) of
-        {ok, Conn} when not IsConnOpened ->
-            case quicer:start_stream(Conn, StreamOpts) of
-                {ok, Stream} ->
-                    {ok, {quic, Conn, Stream}};
-                {error, Type, Info} ->
-                    {error, {Type, Info}};
-                Error ->
+        {ok, Conn} when not is_map_key(handle, ConnOpts) ->
+            case check_encryption(Conn, ConnOpts) of
+                ok -> start_stream(Conn, StreamOpts);
+                {error, _} = Error ->
+                    _ = quicer:close_connection(Conn),
                     Error
             end;
         {ok, _Conn} ->
@@ -153,6 +162,24 @@ do_1rtt_connect(Host, Port, ConnOpts, StreamOpts, Timeout) ->
             {error, {transport_down, Reason}};
         {error, _} = Error ->
             Error
+    end.
+
+%% MsQuic continues with encryption if the listener declines the extension.
+check_encryption(Conn, #{disable_1rtt_encryption := true}) ->
+    case quicer:getopt(Conn, disable_1rtt_encryption) of
+        {ok, true} -> ok;
+        {ok, false} -> {error, {not_negotiated, disable_1rtt_encryption}};
+        not_found -> {error, {disable_1rtt_encryption, not_found}};
+        {error, Reason} -> {error, {disable_1rtt_encryption, Reason}}
+    end;
+check_encryption(_, _) ->
+    ok.
+
+start_stream(Conn, StreamOpts) ->
+    case quicer:start_stream(Conn, StreamOpts) of
+        {ok, Stream} -> {ok, {quic, Conn, Stream}};
+        {error, Type, Info} -> {error, {Type, Info}};
+        Error -> Error
     end.
 
 send({quic, _Conn, Stream}, Bin) ->
@@ -198,32 +225,53 @@ local_addr(SOpts) ->
             [{param_conn_local_address, inet:ntoa(IpAddr) ++ ":" ++integer_to_list(Port)}]
     end.
 
-ssl_opts(SOpts) ->
-    proplists:get_value(ssl_opts, SOpts, []).
+option_list(Opts) when is_map(Opts) -> maps:to_list(Opts);
+option_list(Opts) when is_list(Opts) -> Opts.
 
--spec from_sockopts(proplists:proplist()) -> {ConnOpts::map(), StreamOpts::map()}.
+-spec from_sockopts(proplists:proplist()) -> {ok, map(), map()} | {error, term()}.
 from_sockopts(SockOpts) ->
-    {UserConnOpts0, UserStreamOpts0} = proplists:get_value(quic_opts, SockOpts, {[], []}),
+    {UserConnOpts, UserStreamOpts} = proplists:get_value(quic_opts, SockOpts, {[], []}),
+    Ssl = proplists:get_value(ssl, SockOpts),
+    SslOpts = option_list(proplists:get_value(ssl_opts, SockOpts, [])),
     %% Mandatory defaults
     KeepAlive = proplists:get_value(keepalive, SockOpts, 60),
     DefConnOpts = [ {alpn, ["mqtt"]}
                   , {idle_timeout_ms, timer:seconds(KeepAlive * 3)}
                   , {peer_unidi_stream_count, 1}
                   , {peer_bidi_stream_count, 3}
-                  , {verify, proplists:get_value(verify, SockOpts, verify_none)}
+                  , {verify, proplists:get_value(verify, SockOpts, verify_peer)}
                   , {quic_event_mask, ?QUICER_CONNECTION_EVENT_MASK_NST}],
     %% Deprecated but for backward compatibility
     OptionalOpts = lists:filter(fun({handle, _}) -> true;
                                    ({nst, _}) -> true;
                                    (_) -> false
                                 end, SockOpts),
-    QuicConnOpts = maps:from_list(DefConnOpts
-                                  ++ ssl_opts(SockOpts)
-                                  ++ local_addr(SockOpts)
-                                  ++ OptionalOpts
-                                  ++ UserConnOpts0),
-    QuicStremOpts = maps:from_list([{active, 1} | UserStreamOpts0]),
-    {QuicConnOpts, QuicStremOpts}.
+    ConnOpts = DefConnOpts ++ SslOpts ++ local_addr(SockOpts)
+               ++ OptionalOpts ++ option_list(UserConnOpts),
+    case validate_options(ConnOpts, Ssl) of
+        ok ->
+            ConnMap = maps:from_list(ConnOpts),
+            StreamMap = maps:from_list([{active, 1} | option_list(UserStreamOpts)]),
+            case Ssl of
+                false -> {ok, ConnMap#{disable_1rtt_encryption => true}, StreamMap};
+                _ -> {ok, ConnMap, StreamMap}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Validate before merging. Quicer treats unknown verify values as verify_none.
+validate_options([{verify, V} | _], _)
+  when V =/= verify_peer, V =/= peer, V =/= verify_none, V =/= none ->
+    {error, {invalid_option, {verify, V}}};
+validate_options([{disable_1rtt_encryption, V} | _], _) when not is_boolean(V) ->
+    {error, {invalid_option, {disable_1rtt_encryption, V}}};
+validate_options([{disable_1rtt_encryption, Ssl} | _], Ssl) ->
+    {error, {conflicting_options, ssl, disable_1rtt_encryption}};
+validate_options([_ | Rest], Ssl) ->
+    validate_options(Rest, Ssl);
+validate_options([], _) ->
+    ok.
 
 -else.
 %% BUILD_WITHOUT_QUIC

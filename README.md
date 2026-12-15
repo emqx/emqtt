@@ -62,6 +62,7 @@ A long option can have the following syntax:
             [--enable-websocket [<enable_websocket>]]
             [--enable-quic [<enable_quic>]]
             [--enable-ssl [<enable_ssl>]]
+            [--verify [<verify>]]
             [--tls-version [<tls_version>]]
             [--CAfile <cafile>] [--cert <cert>] [--key <key>]
             [--payload <payload>]
@@ -150,28 +151,31 @@ A long option can have the following syntax:
 
 <span id="enable-quic">**`--enable-quic`**</span>
 
-&ensp;&ensp;Use quic as transport. This option can't be combined with `--enable-ssl` or `--enable-websocket`
-
+&ensp;&ensp;Use QUIC with encryption and server certificate verification enabled by default. Specify the listener port with `-p`. This option can't be combined with `--enable-websocket`.
 
 <span id="enable-ssl">**`--enable-ssl`**</span>
 
-&ensp;&ensp;Specify enable SSL/TLS transport or not. This option can't be used with `--enable-websocket` currently.
+&ensp;&ensp;Enable TLS for TCP. With QUIC, explicitly setting `--enable-ssl=false` requests [unencrypted 1-RTT traffic for benchmarks](#quic-security). This option can't be used with `--enable-websocket` currently.
+
+<span id="verify">**`--verify`**</span>
+
+&ensp;&ensp;Verify the server certificate. Defaults to true for QUIC and false for TCP over TLS. Setting `--verify=false` skips certificate verification and leaves encryption unchanged.
 
 <span id="tls-version">**`--tls-version`**</span>
 
-&ensp;&ensp;Specify which TLS protocol version to use when communicating with the broker. Valid options are tlsv1.3, tlsv1.2, tlsv1.1 and tlsv1. Defaults to tlsv1.2.
+&ensp;&ensp;Specify which TLS protocol version to use for TCP. Valid options are tlsv1.3, tlsv1.2, tlsv1.1 and tlsv1. Defaults to tlsv1.2.
 
 <span id="CAfile">**`--CAfile`**</span>
 
-&ensp;&ensp;Specify the path to a file containing PEM encoded CA certificates. This must be used in conjunction with `--enable-ssl`.
+&ensp;&ensp;Specify the path to a file containing PEM encoded CA certificates for TLS or QUIC.
 
 <span id="cert">**`--cert`**</span>
 
-&ensp;&ensp;Specify the path to a file containing a PEM encoded certificate for this client, if required by the server. This must be used in conjunction with `--enable-ssl`.
+&ensp;&ensp;Specify the path to a PEM encoded client certificate for TLS or QUIC, if required by the server.
 
 <span id="key">**`--key`**</span>
 
-&ensp;&ensp;Specify the path to a file containing a PEM encoded private key for this client, if required by the server. This must be used in conjunction with `--enable-ssl`.
+&ensp;&ensp;Specify the path to a PEM encoded client private key for TLS or QUIC, if required by the server.
 
 #### Examples
 
@@ -218,6 +222,7 @@ Client emqtt-zhouzibodeMacBook-Pro-1e4677ab46cecf1298ac sent DISCONNECT
             [--enable-websocket [<enable_websocket>]]
             [--enable-quic [<enable_quic>]]
             [--enable-ssl [<enable_ssl>]]
+            [--verify [<verify>]]
             [--tls-version [<tls_version>]]
             [--CAfile <cafile>] [--cert <cert>]
             [--key <key>]
@@ -308,6 +313,10 @@ Client emqtt-zhouzibodeMacBook-Pro-1e4677ab46cecf1298ac sent DISCONNECT
 **`--enable-ssl`**
 
 &ensp;&ensp;See also [--enable-ssl](#enable-ssl).
+
+**`--verify`**
+
+&ensp;&ensp;See also [--verify](#verify).
 
 **`--tls-version`**
 
@@ -551,11 +560,15 @@ Additional options for `gen_tcp:connect/3`.
 
 `{ssl, boolean()}`
 
-Enable SSL/TLS transport or not. Defaults to false.
+Enable TLS for TCP. Defaults to false for TCP. For QUIC, omit this option or set it to true to use encryption. See [QUIC security](#quic-security) before setting it to false.
 
 `{ssl_opts, Options}`
 
-Additional options for `ssl:connect/3`.
+Additional options for `ssl:connect/3`. QUIC passes these options to quicer for the TLS handshake regardless of the `ssl` setting.
+
+`{quic_opts, {ConnectionOptions, StreamOptions}}`
+
+Pass quicer connection and stream options as lists of key-value pairs or maps. Connection options take precedence over `ssl_opts`.
 
 `{ws_path, Path}`
 
@@ -860,6 +873,39 @@ Pause the client process. The paused client process will ignore all `PUBLISH` pa
 &ensp;&ensp;&ensp;&ensp;**Client = [client()](#client)**
 
 Resume a client process from a paused state.
+
+### QUIC security
+
+`emqtt:quic_connect/1` encrypts traffic and verifies the server certificate
+by default. If your broker uses a private CA, supply its certificate with
+`cacertfile` or the CLI flag `--CAfile`.
+
+```erlang
+{ok, Client} = emqtt:start_link([{host, "broker.example.com"}, {port, 14567},
+                                 {ssl_opts, [{cacertfile, "ca.pem"}]}]),
+{ok, _} = emqtt:quic_connect(Client).
+```
+
+The `verify` option in `ssl_opts` or `quic_opts` accepts `verify_peer` (alias
+`peer`) and `verify_none` (alias `none`). Use `verify_none` only if you intend
+to skip server authentication. Invalid values fail the connection even if
+another option would override them.
+
+**For isolated benchmarks only**, set `{ssl, false}` or pass
+`--enable-quic --enable-ssl=false`. This requests the MsQuic extension
+`{disable_1rtt_encryption, true}`. The TLS handshake still verifies the
+certificate by default, but MQTT credentials and payloads travel without
+1-RTT protection. Use test data and disposable credentials.
+
+The quicer listener must set `{allow_insecure, true}`. If the listener declines,
+the client returns `{error, {not_negotiated, disable_1rtt_encryption}}`.
+The client checks the negotiated mode on every connection and reconnect,
+including when resuming a session with `nst`. Benchmark mode waits for the
+handshake before sending MQTT traffic and rejects `open_quic_connection/1`.
+
+You can also set `disable_1rtt_encryption` directly in the connection options
+of `quic_opts`. If you supply both `ssl` and `disable_1rtt_encryption`, their
+boolean values must be opposite.
 
 ### Examples
 
