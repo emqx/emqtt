@@ -227,11 +227,22 @@ local_addr(SOpts) ->
 option_list(Opts) when is_map(Opts) -> maps:to_list(Opts);
 option_list(Opts) when is_list(Opts) -> Opts.
 
+%% OTP accepts these socket options as atoms. Quicer takes a map.
+ssl_option(Mode) when Mode =:= binary; Mode =:= list -> {mode, Mode};
+ssl_option(Family) when Family =:= inet; Family =:= inet6 -> {Family, true};
+ssl_option(Opt) -> Opt.
+
 -spec from_sockopts(proplists:proplist()) -> {ok, map(), map()} | {error, term()}.
 from_sockopts(SockOpts) ->
+    case proplists:lookup(ssl, SockOpts) of
+        none -> from_sockopts(SockOpts, undefined);
+        {ssl, Ssl} when is_boolean(Ssl) -> from_sockopts(SockOpts, Ssl);
+        Invalid -> {error, {invalid_option, Invalid}}
+    end.
+
+from_sockopts(SockOpts, Ssl) ->
     {UserConnOpts, UserStreamOpts} = proplists:get_value(quic_opts, SockOpts, {[], []}),
-    Ssl = proplists:get_value(ssl, SockOpts),
-    SslOpts = option_list(proplists:get_value(ssl_opts, SockOpts, [])),
+    SslOpts = [ssl_option(Opt) || Opt <- option_list(proplists:get_value(ssl_opts, SockOpts, []))],
     %% Mandatory defaults
     KeepAlive = proplists:get_value(keepalive, SockOpts, 60),
     DefConnOpts = [ {alpn, ["mqtt"]}
@@ -267,8 +278,10 @@ validate_options([{disable_1rtt_encryption, V} | _], _) when not is_boolean(V) -
     {error, {invalid_option, {disable_1rtt_encryption, V}}};
 validate_options([{disable_1rtt_encryption, Ssl} | _], Ssl) ->
     {error, {conflicting_options, ssl, disable_1rtt_encryption}};
-validate_options([_ | Rest], Ssl) ->
+validate_options([{_, _} | Rest], Ssl) ->
     validate_options(Rest, Ssl);
+validate_options([Invalid | _], _) ->
+    {error, {invalid_option, Invalid}};
 validate_options([], _) ->
     ok.
 

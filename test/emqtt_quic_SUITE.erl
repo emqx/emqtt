@@ -36,6 +36,7 @@ all() ->
      t_quic_sock_fail,
      t_quic_security,
      t_quic_security_errors,
+     t_quic_ssl_options,
      t_quic_unencrypted_refused,
      t_quic_unencrypted_resume,
      t_quic_unencrypted_reconnect,
@@ -215,6 +216,20 @@ t_quic_security(Config) ->
 t_quic_security_errors(_Config) ->
     process_flag(trap_exit, true),
 
+    %% GIVEN a non-boolean ssl option
+    BadSsl = {ssl, "false"},
+    %% WHEN the caller uses the QUIC transport directly
+    Open = emqtt_quic:open_connection([BadSsl]),
+    Connect = emqtt_quic:connect("localhost", 4570, [BadSsl], 3000),
+    %% THEN both entry points reject it before opening a connection.
+    ?assertEqual({error, {invalid_option, BadSsl}}, Open),
+    ?assertEqual({error, {invalid_option, BadSsl}}, Connect),
+
+    %% WHEN a security option is supplied as a bare atom in ssl_opts
+    Bare = emqtt_quic:open_connection([{ssl_opts, [disable_1rtt_encryption]}]),
+    %% THEN it cannot accidentally enable unencrypted traffic.
+    ?assertEqual({error, {invalid_option, disable_1rtt_encryption}}, Bare),
+
     %% GIVEN a misspelled verification mode in ssl_opts
     BadVerify = {verify, verify_peeer},
     %% WHEN quic_opts supplies a valid override
@@ -247,6 +262,30 @@ t_quic_security_errors(_Config) ->
     ?assertEqual(Unsupported, emqtt_quic:connect("localhost", 4570,
                                                 [{ssl, false}, {handle, make_ref()}], 3000)).
 
+t_quic_ssl_options(Config) ->
+    %% GIVEN a trusted QUIC broker and OTP socket options in atom form
+    Broker = [{host, ?config(host, Config)}, {port, ?config(port, Config)}],
+    SslOpts = ?config(ssl_opts, Config),
+    lists:foreach(
+      fun(Atoms) ->
+          %% WHEN the client connects with these options and the test CA
+          {ok, C} = emqtt:start_link([{ssl_opts, Atoms ++ SslOpts} | Broker]),
+          %% THEN the TLS handshake succeeds and the broker responds.
+          {ok, _} = emqtt:quic_connect(C),
+          pong = emqtt:ping(C),
+          ok = emqtt:disconnect(C)
+      end,
+      [[binary, inet], [list, inet6]]),
+
+    %% WHEN defaults are appended after the caller's explicit TLS settings
+    Defaults = [{ssl, false}, {ssl_opts, []}],
+    {ok, Client} = emqtt:start_link([{ssl, true}, trust_ca(Config)] ++ Broker ++ Defaults),
+    %% THEN the first settings retain encryption and the trusted CA.
+    {ok, _} = emqtt:quic_connect(Client),
+    {quic, Conn, _} = proplists:get_value(socket, emqtt:info(Client)),
+    ?assertEqual({ok, false}, quicer:getopt(Conn, disable_1rtt_encryption)),
+    ok = emqtt:disconnect(Client).
+
 t_quic_unencrypted_refused(Config) ->
     %% GIVEN a trusted listener that requires 1-RTT encryption
     Port = 4571,
@@ -276,7 +315,9 @@ t_quic_unencrypted_resume(Config) ->
         %% WHEN the client presents the ticket and requests the same mode
         {ok, {quic, Conn2, _} = Sock2} =
             emqtt_quic:connect("localhost", Port, [{nst, Ticket} | Opts], 3000),
-        %% THEN the new connection carries unencrypted 1-RTT traffic.
+        %% THEN the session was resumed and the new connection uses unencrypted 1-RTT.
+        {ok, Stats} = quicer:getopt(Conn2, statistics_v2),
+        ?assertEqual(1, proplists:get_value(resumption_succeeded, Stats)),
         send_and_recv_with(Sock2),
         ?assertEqual({ok, true}, quicer:getopt(Conn2, disable_1rtt_encryption)),
         %% The synchronous connect must have consumed the handshake event.
