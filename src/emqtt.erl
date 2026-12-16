@@ -789,7 +789,7 @@ connected({call, From}, {publish, Msg = #mqtt_msg{qos = QoS}},
             Now = now_ts(),
             Meta = #{first_sent_at => Now, last_sent_at => Now, retry_count => 0},
             Inflight1 = maps:put(PacketId, {publish, Msg1, Meta}, Inflight),
-            ensure_delivery_timer(),
+            ensure_delivery_timer(get_message_delivery_timeout()),
             set_inflight_cnt(maps:size(Inflight1)),
             State1 = ensure_retry_timer(NewState#state{inflight = Inflight1}),
             Actions = [{reply, From, {ok, PacketId}}],
@@ -857,23 +857,24 @@ connected(cast, ?PUBACK_PACKET(_PacketId, _ReasonCode, _Properties) = PubAck, St
 
 connected(cast, ?PUBREC_PACKET(PacketId, _ReasonCode), State = #state{inflight = Inflight0}) ->
     Inflight = maybe_upgrade_inflight_data_structure(Inflight0),
-    NState = case maps:find(PacketId, Inflight) of
-                 {ok, {publish, _Msg, _Meta}} ->
-                     Now = now_ts(),
-                     Meta = #{first_sent_at => Now,
-                              last_sent_at => Now,
-                              retry_count => 0
-                             },
-                     Inflight1 = maps:put(PacketId, {pubrel, PacketId, Meta}, Inflight),
-                     State#state{inflight = Inflight1};
-                 {ok, {pubrel, _Ref, _Ts}} ->
-                     ?LOG(notice, "Duplicated PUBREC Packet: ~p", [PacketId], State),
-                     State;
-                 error ->
-                     ?LOG(warning, "Unexpected PUBREC Packet: ~p", [PacketId], State),
-                     State
-        end,
-    send_puback(?PUBREL_PACKET(PacketId), NState);
+    Now = now_ts(),
+    case maps:find(PacketId, Inflight) of
+        {ok, {Type, _, Meta} = Entry} ->
+            case delivery_deadline(Meta) =< Now of
+                true ->
+                    {keep_state, expire_inflight_msg({PacketId, Entry}, State)};
+                false when Type =:= publish ->
+                    RelMeta = Meta#{last_sent_at => Now, retry_count => 0},
+                    Inflight1 = maps:put(PacketId, {pubrel, PacketId, RelMeta}, Inflight),
+                    send_puback(?PUBREL_PACKET(PacketId), State#state{inflight = Inflight1});
+                false ->
+                    ?LOG(notice, "Duplicated PUBREC Packet: ~p", [PacketId], State),
+                    send_puback(?PUBREL_PACKET(PacketId), State)
+            end;
+        error ->
+            ?LOG(warning, "Unexpected PUBREC Packet: ~p", [PacketId], State),
+            send_puback(?PUBREL_PACKET(PacketId), State)
+    end;
 
 %%TODO::... if auto_ack is false, should we take PacketId from the map?
 connected(cast, ?PUBREL_PACKET(PacketId, _ReasonCode),
@@ -968,18 +969,16 @@ connected(info, {timeout, TRef, retry}, State = #state{retry_timer = TRef,
     Inflight = maybe_upgrade_inflight_data_structure(Inflight0),
     case maps:size(Inflight) == 0 of
         true  -> {keep_state, State#state{retry_timer = undefined}};
-        false -> retry_send(State#state{retry_timer = undefined})
+        false -> retry_send(State#state{inflight = Inflight, retry_timer = undefined})
     end;
 
-connected(info, {timeout, _TRef, delivery_timeout}, State = #state{inflight = Inflight}) ->
-    clean_delivery_timer(),
-    case maps:size(Inflight) == 0 of
-        true  ->
-            {keep_state, State};
-        false ->
-            State1 = expiry_inflight_msgs(now_ts(), State),
-            ensure_delivery_timer(),
-            {keep_state, State1}
+connected(info, {timeout, TRef, delivery_timeout}, State) ->
+    case get(delivery_timer) of
+        TRef ->
+            erase(delivery_timer),
+            {keep_state, expiry_inflight_msgs(now_ts(), State)};
+        _ ->
+            keep_state_and_data
     end;
 
 connected(EventType, EventContent, Data) ->
@@ -1104,34 +1103,33 @@ is_inflight_full(#state{max_inflight = infinity}) ->
 is_inflight_full(#state{max_inflight = MaxLimit, inflight = Inflight}) ->
     maps:size(Inflight) >= MaxLimit.
 
-delete_inflight(?PUBACK_PACKET(PacketId, ReasonCode, Properties),
-                State = #state{inflight = Inflight}) ->
+delete_inflight(?PUBACK_PACKET(PacketId, ReasonCode, Properties), State) ->
+    ack_inflight(publish, PacketId, ReasonCode, Properties, State);
+delete_inflight(?PUBCOMP_PACKET(PacketId, ReasonCode, Properties), State) ->
+    ack_inflight(pubrel, PacketId, ReasonCode, Properties, State).
+
+ack_inflight(Type, PacketId, ReasonCode, Properties, State = #state{inflight = Inflight}) ->
     case maps:find(PacketId, Inflight) of
-        {ok, {publish, #mqtt_msg{packet_id = PacketId}, _Meta}} ->
-            ok = eval_msg_handler(State, puback, #{packet_id   => PacketId,
-                                                   reason_code => ReasonCode,
-                                                   properties  => Properties}),
-            Inflight1 = maps:remove(PacketId, Inflight),
-            set_inflight_cnt(maps:size(Inflight1)),
-            State#state{inflight = Inflight1};
-        error ->
+        {ok, {Type, _, Meta} = Entry} ->
+            case delivery_deadline(Meta) =< now_ts() of
+                true -> expire_inflight_msg({PacketId, Entry}, State);
+                false ->
+                    complete_inflight(PacketId, #{reason_code => ReasonCode,
+                                                  properties => Properties}, State)
+            end;
+        _ when Type =:= publish ->
             ?LOG(warning, "Unexpected PUBACK: ~p", [PacketId], State),
-            State
-    end;
-delete_inflight(?PUBCOMP_PACKET(PacketId, ReasonCode, Properties),
-                State = #state{inflight = Inflight}) ->
-    case maps:find(PacketId, Inflight) of
-        {ok, {pubrel, _PacketId, _Meta}} ->
-            ok = eval_msg_handler(State, puback, #{packet_id   => PacketId,
-                                                   reason_code => ReasonCode,
-                                                   properties  => Properties}),
-            Inflight1 = maps:remove(PacketId, Inflight),
-            set_inflight_cnt(maps:size(Inflight1)),
-            State#state{inflight = Inflight1};
-        error ->
+            State;
+        _ ->
             ?LOG(warning, "Unexpected PUBCOMP Packet: ~p", [PacketId], State),
             State
-     end.
+    end.
+
+complete_inflight(PacketId, Ack, State = #state{inflight = Inflight}) ->
+    ok = eval_msg_handler(State, puback, Ack#{packet_id => PacketId}),
+    Inflight1 = maps:remove(PacketId, Inflight),
+    set_inflight_cnt(maps:size(Inflight1)),
+    State#state{inflight = Inflight1}.
 
 delete_inflight_when_full(Packet, State) ->
     State1 = delete_inflight(Packet, State),
@@ -1140,35 +1138,30 @@ delete_inflight_when_full(Packet, State) ->
         false -> {next_state, connected, State1}
     end.
 
-expiry_inflight_msgs(Now, State = #state{inflight = Inflight}) ->
-    Fun = fun(PacketId, {Type, Msg, Meta}, Acc) ->
-              SentAt = maps:get(first_sent_at, Meta),
-              ExpiryTime = get_message_delivery_timeout(),
-              case Now - SentAt of
-                  Diff when Diff >= ExpiryTime ->
-                      Acc#{PacketId => {Type, Msg, Meta}};
-                  _ ->
-                      Acc
-              end
-          end,
-    ExpiredMsgs = maps:fold(Fun, Inflight, #{}),
-    case maps:size(ExpiredMsgs) of
-        0 -> State;
-        _ ->
-            ExpiredMsgs1 = lists:sort(
-                fun({_, {_, _, #{last_sent_at := Ts1}}}, {_, {_, _, #{last_sent_at := Ts2}}}) ->
-                    Ts1 < Ts2
-                end, maps:to_list(ExpiredMsgs)
-            ),
-            delete_expired_inflight_msgs(ExpiredMsgs1, State)
-    end.
+delivery_deadline(#{first_sent_at := SentAt}) ->
+    SentAt + get_message_delivery_timeout();
+delivery_deadline(OsTimestamp) when is_tuple(OsTimestamp) ->
+    timestamp_to_ms(OsTimestamp) + get_message_delivery_timeout().
 
-delete_expired_inflight_msgs([], State) ->
-    State;
-delete_expired_inflight_msgs(
-  [{PacketId, {Type, Msg, _Meta}} | Msgs],
-  State = #state{inflight = Inflight}
-) ->
+expiry_inflight_msgs(Now, State = #state{inflight = Inflight}) ->
+    %% A single timer tracks the earliest remaining deadline across both QoS phases.
+    {Expired, Next} = maps:fold(
+        fun(Id, {_, _, Meta} = Entry, {Due, Earliest}) ->
+            case delivery_deadline(Meta) of
+                Deadline when Deadline =< Now -> {[{Id, Entry} | Due], Earliest};
+                Deadline -> {Due, min(Deadline, Earliest)}
+            end
+        end, {[], infinity}, Inflight),
+    case Next of
+        infinity -> ok;
+        _ -> ensure_delivery_timer(max(0, Next - now_ts()))
+    end,
+    lists:foldl(fun expire_inflight_msg/2, State, lists:sort(fun sent_before/2, Expired)).
+
+sent_before({_, {_, _, #{last_sent_at := A}}}, {_, {_, _, #{last_sent_at := B}}}) ->
+    A =< B.
+
+expire_inflight_msg({PacketId, {Type, Msg, _Meta}}, State) ->
     case Type of
         publish ->
             #mqtt_msg{topic = Topic} = Msg,
@@ -1176,16 +1169,9 @@ delete_expired_inflight_msgs(
         pubrel ->
             ?LOG(info, "Pubrel ~p expired", [PacketId], State)
     end,
-    ok = eval_msg_handler(State, puback, #{packet_id   => PacketId,
-                                           %% Treat 16#FF as internal error
-                                           reason_code => 16#FF,
-                                           reason_code_name => expired,
-                                           properties  => #{}}),
     inc_delivery_timeout(),
-    Inflight1 = maps:remove(PacketId, Inflight),
-    set_inflight_cnt(maps:size(Inflight1)),
-    State1 = State#state{inflight = Inflight1},
-    delete_expired_inflight_msgs(Msgs, State1).
+    complete_inflight(PacketId, #{reason_code => 16#FF, reason_code_name => expired,
+                                  properties => #{}}, State).
 
 assign_id(?NO_CLIENT_ID, Props) ->
     case maps:find('Assigned-Client-Identifier', Props) of
@@ -1265,24 +1251,30 @@ do_ensure_retry_timer(_Interval, State) ->
     State.
 
 retry_send(State = #state{inflight = Inflight}) ->
-    SortFun = fun({_, _, #{last_sent_at := Ts1}}, {_, _, #{last_sent_at := Ts2}}) -> Ts1 < Ts2 end,
-    Msgs = lists:sort(SortFun, maps:values(Inflight)),
-    retry_send(Msgs, now_ts(), State).
+    retry_send(lists:sort(fun sent_before/2, maps:to_list(Inflight)), State).
 
-retry_send([], _Now, State) ->
+retry_send([], State = #state{inflight = Inflight}) when map_size(Inflight) =:= 0 ->
+    {keep_state, State};
+retry_send([], State) ->
     {keep_state, ensure_retry_timer(State)};
-retry_send([{Type, Msg, Meta} | Msgs], Now, State = #state{retry_interval = Interval}) ->
-    Ts = maps:get(last_sent_at, Meta),
+retry_send([{_, {Type, Msg, Meta}} = Entry | Msgs], State = #state{retry_interval = Interval}) ->
+    Now = now_ts(),
+    Deadline = delivery_deadline(Meta),
     Tried = maps:get(retry_count, Meta),
-    Diff = Now - Ts,
-    case {Tried >= get_max_retry_count(), (Diff >= Interval)} of
-        {true, _} ->
-            retry_send(Msgs, Now, State);
-        {false, true} -> case retry_send(Type, Msg, Meta, Now, State) of
-                     {ok, NewState} -> retry_send(Msgs, Now, NewState);
-                     {error, Error} -> {stop, Error}
-                 end;
-        {false, false} -> {keep_state, do_ensure_retry_timer(Interval - Diff, State)}
+    Limit = get_max_retry_count(),
+    Diff = Now - maps:get(last_sent_at, Meta),
+    if
+        Now >= Deadline ->
+            retry_send(Msgs, expire_inflight_msg(Entry, State));
+        Tried >= Limit ->
+            retry_send(Msgs, State);
+        Diff >= Interval ->
+            case retry_send(Type, Msg, Meta, Now, State) of
+                {ok, NewState} -> retry_send(Msgs, NewState);
+                {error, Error} -> {stop, Error}
+            end;
+        true ->
+            {keep_state, do_ensure_retry_timer(Interval - Diff, State)}
     end.
 
 retry_send(publish, Msg = #mqtt_msg{qos = QoS, packet_id = PacketId},
@@ -1537,22 +1529,10 @@ get_message_delivery_timeout() ->
         Value     -> Value
     end.
 
-ensure_delivery_timer() ->
-    Interval = get_message_delivery_timeout() + 1000,
-    case erlang:get(delivery_timer) of
-        undefined ->
-            TRef = erlang:start_timer(Interval, self(), delivery_timeout),
-            erlang:put(delivery_timer, TRef);
-        _TRef ->
-            ok
-    end.
-
-clean_delivery_timer() ->
-    case erlang:get(delivery_timer) of
-        undefined -> ok;
-        TRef ->
-            erlang:cancel_timer(TRef),
-            erlang:erase(delivery_timer)
+ensure_delivery_timer(Delay) ->
+    case get(delivery_timer) of
+        undefined -> put(delivery_timer, erlang:start_timer(Delay, self(), delivery_timeout));
+        _ -> ok
     end.
 
 collect_stats() ->
@@ -1577,3 +1557,125 @@ get_inflight_cnt() ->
         undefined -> 0;
         Value -> Value
     end.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+expiry_inflight_msgs_test_() ->
+    {spawn, fun check_inflight_expiry/0}.
+
+check_inflight_expiry() ->
+    put_message_delivery_timeout(1000),
+    Now = now_ts(),
+    Fresh = inflight_publish(1, Now - 1, Now - 1),
+    Pending = {pubrel, 2, #{first_sent_at => Now - 999, last_sent_at => Now - 999}},
+    Retried = inflight_publish(3, Now - 1000, Now - 10),
+    Overdue = {pubrel, 4, #{first_sent_at => Now - 1001, last_sent_at => Now - 1001}},
+    State = #state{owner = self(), clientid = <<"expiry">>,
+                   inflight = #{1 => Fresh, 2 => Pending, 3 => Retried, 4 => Overdue}},
+    State1 = expiry_inflight_msgs(Now, State),
+    ?assertEqual(#{1 => Fresh, 2 => Pending}, State1#state.inflight),
+    ?assertMatch(#{packet_id := 4, reason_code := 16#FF, reason_code_name := expired}, next_ack()),
+    ?assertMatch(#{packet_id := 3, reason_code := 16#FF, reason_code_name := expired}, next_ack()),
+    ?assertEqual(State1, expiry_inflight_msgs(Now, State1)),
+    ?assertEqual(#{delivery_timeout => 2, inflight_cnt => 2}, collect_stats()),
+    ?assertEqual(none, next_ack()).
+
+delivery_deadline_test_() ->
+    [{spawn, fun check_next_deadline/0},
+     {spawn, fun check_expired_retry/0},
+     {spawn, fun check_late_acks/0},
+     {spawn, fun check_pubrec_deadline/0}].
+
+delivery_state() ->
+    {ok, initialized, State} = init([[{clientid, <<"delivery">>}, {retry_interval, 20},
+                                     {message_delivery_timeout, 30}]]),
+    State#state{owner = self()}.
+
+inflight_publish(Id, First, Last) ->
+    {publish, #mqtt_msg{packet_id = Id, qos = 1, topic = <<"t">>, payload = <<"v">>},
+     #{first_sent_at => First, last_sent_at => Last, retry_count => 1}}.
+
+check_next_deadline() ->
+    State = delivery_state(),
+    Now = now_ts(),
+    Due = inflight_publish(1, Now - 31000, Now - 11000),
+    Soon = {pubrel, 2, #{first_sent_at => Now - 29000, last_sent_at => Now - 9000,
+                         retry_count => 1}},
+    Fresh = inflight_publish(3, Now - 1000, Now - 1000),
+    Ref = make_ref(),
+    put(delivery_timer, Ref),
+    S0 = State#state{retry_interval = 0, inflight = #{1 => Due, 2 => Soon, 3 => Fresh}},
+    {keep_state, S1} = connected(info, {timeout, Ref, delivery_timeout}, S0),
+    ?assertEqual(#{2 => Soon, 3 => Fresh}, S1#state.inflight),
+    ?assertMatch(#{packet_id := 1, reason_code_name := expired}, next_ack()),
+    Remaining = erlang:read_timer(get(delivery_timer)),
+    ?assert(is_integer(Remaining) andalso Remaining > 0 andalso Remaining =< 1000),
+    ?assertEqual(keep_state_and_data, connected(info, {timeout, Ref, delivery_timeout}, S1)),
+    {keep_state, S2} = connected(cast, ?PUBACK_PACKET(3), S1),
+    {keep_state, S3} = connected(cast, ?PUBCOMP_PACKET(2), S2),
+    ?assertMatch(#{packet_id := 3, reason_code := 0}, next_ack()),
+    ?assertMatch(#{packet_id := 2, reason_code := 0}, next_ack()),
+    ?assertEqual(#{}, S3#state.inflight),
+    ?assertEqual(S3, expiry_inflight_msgs(Now, S3)),
+    ?assertEqual(none, next_ack()).
+
+check_expired_retry() ->
+    State = delivery_state(),
+    Now = now_ts(),
+    Due = inflight_publish(1, Now - 40000, Now - 20000),
+    {publish, _, Meta} = Due,
+    Fresh = inflight_publish(3, Now, Now),
+    Ref = make_ref(),
+    S0 = State#state{retry_timer = Ref, inflight = #{1 => Due, 2 => {pubrel, 2, Meta}, 3 => Fresh}},
+    {keep_state, S1} = connected(info, {timeout, Ref, retry}, S0),
+    ?assertEqual(#{3 => Fresh}, S1#state.inflight),
+    ?assertEqual([1, 2], lists:sort([Id || #{packet_id := Id, reason_code_name := expired}
+                                          <- [next_ack(), next_ack()]])),
+    ?assertEqual(S1, expiry_inflight_msgs(Now, S1)),
+    ?assertEqual(#{delivery_timeout => 2, inflight_cnt => 1}, collect_stats()),
+    ?assertEqual(none, next_ack()).
+
+check_late_acks() ->
+    State = delivery_state(),
+    Now = now_ts(),
+    Due = inflight_publish(1, Now - 30000, Now),
+    {publish, _, Meta} = Due,
+    S0 = State#state{inflight = #{1 => Due, 2 => {pubrel, 2, Meta}}},
+    {keep_state, S1} = connected(cast, ?PUBACK_PACKET(1), S0),
+    {keep_state, S2} = connected(cast, ?PUBCOMP_PACKET(2), S1),
+    ?assertMatch(#{packet_id := 1, reason_code_name := expired}, next_ack()),
+    ?assertMatch(#{packet_id := 2, reason_code_name := expired}, next_ack()),
+    ?assertEqual(#{}, S2#state.inflight),
+    ?assertEqual(#{delivery_timeout => 2, inflight_cnt => 0}, collect_stats()).
+
+check_pubrec_deadline() ->
+    State = delivery_state(),
+    First = now_ts() - 20000,
+    {publish, Msg, Meta} = inflight_publish(1, First, First + 10000),
+    S0 = State#state{inflight = #{1 => {publish, Msg#mqtt_msg{qos = 2}, Meta}}},
+    meck:new(emqtt_sock, [passthrough]),
+    try
+        meck:expect(emqtt_sock, send, fun(_, _) -> ok end),
+        {keep_state, S1} = connected(cast, ?PUBREC_PACKET(1), S0),
+        #{1 := {pubrel, 1, RelMeta}} = S1#state.inflight,
+        ?assertMatch(#{first_sent_at := First, retry_count := 0}, RelMeta),
+        ?assert(maps:get(last_sent_at, RelMeta) > First + 10000),
+        ?assertEqual(S1, expiry_inflight_msgs(First + 29999, S1)),
+        S2 = expiry_inflight_msgs(First + 30000, S1),
+        ?assertEqual(#{}, S2#state.inflight),
+        ?assertMatch(#{packet_id := 1, reason_code_name := expired}, next_ack()),
+        Late = Meta#{first_sent_at => now_ts() - 30000},
+        S3 = S2#state{inflight = #{2 => {publish, Msg#mqtt_msg{qos = 2, packet_id = 2}, Late}}},
+        {keep_state, S4} = connected(cast, ?PUBREC_PACKET(2), S3),
+        ?assertEqual(#{}, S4#state.inflight),
+        ?assertMatch(#{packet_id := 2, reason_code_name := expired}, next_ack()),
+        ?assertEqual(1, meck:num_calls(emqtt_sock, send, 2)),
+        ?assertEqual(none, next_ack())
+    after
+        meck:unload(emqtt_sock)
+    end.
+
+next_ack() ->
+    receive {puback, Ack} -> Ack after 0 -> none end.
+-endif.

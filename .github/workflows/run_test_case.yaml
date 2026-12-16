@@ -13,23 +13,26 @@ jobs:
     run_test_case:
 
         runs-on: ubuntu-latest
-
-        container:
-            image: emqx/build-env:erl23.2.7.2-emqx-2-ubuntu20.04
-
+        container: ghcr.io/emqx/emqx-builder/6.3-6:1.15.7-24.3.4.17-3-ubuntu22.04
         steps:
-        - uses: actions/checkout@v1
+        - uses: actions/checkout@v4
+        - name: Set up rebar3
+          run: |
+            git config --global --add safe.directory "$GITHUB_WORKSPACE"
+            curl -fsSL https://github.com/emqx/rebar3/releases/download/3.18.0-emqx-3/rebar3 -o "$RUNNER_TEMP/rebar3"
+            chmod +x "$RUNNER_TEMP/rebar3"
+            echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
         - name: Run tests
           run: |
             make eunit
             make ct
             make cover
-        - uses: actions/upload-artifact@v1
+        - uses: actions/upload-artifact@v4
           if: always()
           with:
             name: logs
             path: _build/test/logs
-        - uses: actions/upload-artifact@v1
+        - uses: actions/upload-artifact@v4
           with:
             name: cover
             path: _build/test/cover

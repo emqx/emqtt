@@ -21,7 +21,7 @@ test_pkg(){
         case ${var##*.} in
             "zip")
             unzip -q $var
-            ./emqtt/bin/emqtt pub -t 'hello' --payload 'hello world' -h broker.emqx.io
+            ./emqtt/bin/emqtt pub -t 'hello' --payload 'hello world' -h 127.0.0.1
             rm -rf emqtt
             ;;
             "deb")
@@ -29,7 +29,7 @@ test_pkg(){
             if [ $(dpkg -l |grep emqtt |awk '{print $1}') != 'ii' ];then
                 echo 'package install error' && exit 1
             fi
-            emqtt pub -t 'hello' --payload 'hello world' -h broker.emqx.io
+            emqtt pub -t 'hello' --payload 'hello world' -h 127.0.0.1
             dpkg -r emqtt
             if [ $(dpkg -l |grep emqtt |awk '{print $1}') != 'rc' ];then
                 echo 'package remove error' && exit 1
@@ -41,7 +41,7 @@ test_pkg(){
             ;;
             "rpm")
             rpm -ivh $var
-            emqtt pub -t 'hello' --payload 'hello world' -h broker.emqx.io
+            emqtt pub -t 'hello' --payload 'hello world' -h 127.0.0.1
             rpm -e emqtt
             ;;
         esac
