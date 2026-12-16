@@ -986,14 +986,17 @@ connected(EventType, EventContent, Data) ->
 
 inflight_full({call, _From}, {publish, #mqtt_msg{qos = QoS}}, _State) when (QoS =:= ?QOS_1); (QoS =:= ?QOS_2) ->
     {keep_state_and_data, [postpone]};
-inflight_full(cast, ?PUBACK_PACKET(_PacketId, _ReasonCode, _Properties) = PubAck, State) ->
-    delete_inflight_when_full(PubAck, State);
-inflight_full(cast, ?PUBCOMP_PACKET(_PacketId, _ReasonCode, _Properties) = PubComp, State) ->
-    delete_inflight_when_full(PubComp, State);
-inflight_full(EventType, EventContent, Data) ->
-    %% inflight_full is a sub-state of connected state,
-    %% delegate all other events to connected state.
-    connected(EventType, EventContent, Data).
+inflight_full(EventType, EventContent, State) ->
+    %% Either an acknowledgement or an expiry can release a postponed publish.
+    case connected(EventType, EventContent, State) of
+        {keep_state, NewState} = Result ->
+            case is_inflight_full(NewState) of
+                true -> Result;
+                false -> {next_state, connected, NewState}
+            end;
+        Result ->
+            Result
+    end.
 
 handle_event({call, From}, stop, _StateName, _State) ->
     {stop_and_reply, normal, [{reply, From, ok}]};
@@ -1130,13 +1133,6 @@ complete_inflight(PacketId, Ack, State = #state{inflight = Inflight}) ->
     Inflight1 = maps:remove(PacketId, Inflight),
     set_inflight_cnt(maps:size(Inflight1)),
     State#state{inflight = Inflight1}.
-
-delete_inflight_when_full(Packet, State) ->
-    State1 = delete_inflight(Packet, State),
-    case is_inflight_full(State1) of
-        true -> {keep_state, State1};
-        false -> {next_state, connected, State1}
-    end.
 
 delivery_deadline(#{first_sent_at := SentAt}) ->
     SentAt + get_message_delivery_timeout();

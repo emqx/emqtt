@@ -53,7 +53,8 @@ groups() ->
        t_stop,
        t_pause_resume,
        t_init,
-       t_connected]},
+       t_connected,
+       t_inflight_full]},
     {mqttv3,[non_parallel_tests],
       [basic_test_v3]},
     {mqttv4, [non_parallel_tests],
@@ -288,7 +289,33 @@ t_connected(_) ->
     [ ?assertMatch(Clientid, Value) || {Key, Value} <- emqtt:info(C), Key =:= clientid].
 
 t_inflight_full(_) ->
-    error('TODO').
+    {ok, C} = emqtt:start_link([{max_inflight, 1}, {message_delivery_timeout, 1},
+                                {retry_interval, 0}]),
+    {ok, _} = emqtt:connect(C),
+    meck:new(emqtt_sock, [passthrough]),
+    try
+        %% Only the first PUBLISH is lost. The broker acknowledges the next one.
+        meck:expect(emqtt_sock, send, 2, meck:seq([ok, meck:passthrough()])),
+        {ok, First} = emqtt:publish(C, <<"t">>, <<"lost">>, 1),
+        Msg = #mqtt_msg{qos = 2, topic = <<"t">>, payload = <<"next">>, props = #{}},
+        Req = gen_statem:send_request(C, {publish, Msg}),
+        ?assertMatch(#{inflight_cnt := 1, delivery_timeout := 0}, emqtt:stats(C)),
+        ?assertEqual(timeout, gen_statem:wait_response(Req, 0)),
+        receive
+            {puback, #{packet_id := First, reason_code_name := expired}} -> ok
+        after 3000 -> ct:fail(missing_expiry)
+        end,
+        {reply, {ok, Second}} = gen_statem:wait_response(Req, 2000),
+        ?assertNotEqual(First, Second),
+        receive
+            {puback, #{packet_id := Second, reason_code := 0}} -> ok
+        after 3000 -> ct:fail(missing_pubcomp)
+        end,
+        ?assertEqual(#{inflight_cnt => 0, delivery_timeout => 1}, emqtt:stats(C))
+    after
+        meck:unload(emqtt_sock),
+        emqtt:stop(C)
+    end.
 
 t_handle_event(_) ->
     error('TODO').
