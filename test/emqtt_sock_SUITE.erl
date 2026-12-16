@@ -202,12 +202,15 @@ gen_connect_test(Config) ->
 
 send_and_recv_with(Sock) ->
     {ok, {{127,0,0,1}, _}} = emqtt_sock:sockname(Sock),
+    {ok, [{send_cnt, Sent}, {recv_cnt, Received}]} = emqtt_sock:getstat(Sock, [send_cnt, recv_cnt]),
     ok = emqtt_sock:send(Sock, <<"hi">>),
     {ok, <<"hi">>} = emqtt_sock:recv(Sock, 0),
     ok = emqtt_sock:setopts(Sock, [{active, 100}]),
     {ok, Stats} = emqtt_sock:getstat(Sock, [send_cnt, recv_cnt]),
-    [{send_cnt, Cnt}, {recv_cnt, Cnt}] = Stats,
-    ?assert((Cnt == 1) or (Cnt == 3)).
+    %% TLS handshake records contribute to the underlying TCP counters.
+    [{send_cnt, Sent1}, {recv_cnt, Received1}] = Stats,
+    ?assert(Sent1 > Sent),
+    ?assert(Received1 > Received).
 
 %%--------------------------------------------------------------------
 %% Helper functions
