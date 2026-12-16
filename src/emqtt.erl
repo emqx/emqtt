@@ -1141,17 +1141,11 @@ delete_inflight_when_full(Packet, State) ->
     end.
 
 expiry_inflight_msgs(Now, State = #state{inflight = Inflight}) ->
-    Fun = fun(PacketId, {Type, Msg, Meta}, Acc) ->
-              SentAt = maps:get(first_sent_at, Meta),
-              ExpiryTime = get_message_delivery_timeout(),
-              case Now - SentAt of
-                  Diff when Diff >= ExpiryTime ->
-                      Acc#{PacketId => {Type, Msg, Meta}};
-                  _ ->
-                      Acc
-              end
-          end,
-    ExpiredMsgs = maps:fold(Fun, Inflight, #{}),
+    Timeout = get_message_delivery_timeout(),
+    ExpiredMsgs = maps:filter(
+        fun(_, {_, _, #{first_sent_at := SentAt}}) -> Now - SentAt >= Timeout end,
+        Inflight
+    ),
     case maps:size(ExpiredMsgs) of
         0 -> State;
         _ ->
@@ -1577,3 +1571,40 @@ get_inflight_cnt() ->
         undefined -> 0;
         Value -> Value
     end.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+expiry_inflight_msgs_test_() ->
+    {spawn, fun check_inflight_expiry/0}.
+
+check_inflight_expiry() ->
+    put_message_delivery_timeout(1000),
+    Now = 10000,
+    Publish = fun(Id, First, Last) ->
+        {publish, #mqtt_msg{packet_id = Id, qos = 1, topic = <<"t">>},
+         #{first_sent_at => First, last_sent_at => Last}}
+    end,
+    Fresh = Publish(1, Now - 1, Now - 1),
+    Pending = {pubrel, 2, #{first_sent_at => Now - 999, last_sent_at => Now - 999}},
+    Retried = Publish(3, Now - 1000, Now - 10),
+    Overdue = {pubrel, 4, #{first_sent_at => Now - 1001, last_sent_at => Now - 1001}},
+    State = #state{owner = self(), clientid = <<"expiry">>,
+                   inflight = #{1 => Fresh, 2 => Pending, 3 => Retried, 4 => Overdue}},
+    State1 = expiry_inflight_msgs(Now, State),
+    ?assertEqual(#{1 => Fresh, 2 => Pending}, State1#state.inflight),
+    ?assertMatch(#{packet_id := 4, reason_code := 16#FF, reason_code_name := expired}, next_ack()),
+    ?assertMatch(#{packet_id := 3, reason_code := 16#FF, reason_code_name := expired}, next_ack()),
+    ?assertEqual(State1, expiry_inflight_msgs(Now, State1)),
+    ?assertEqual(#{delivery_timeout => 2, inflight_cnt => 2}, collect_stats()),
+    {keep_state, State2} = connected(cast, ?PUBACK_PACKET(1), State1),
+    {keep_state, State3} = connected(cast, ?PUBCOMP_PACKET(2), State2),
+    ?assertMatch(#{packet_id := 1, reason_code := 0}, next_ack()),
+    ?assertMatch(#{packet_id := 2, reason_code := 0}, next_ack()),
+    ?assertEqual(#{}, State3#state.inflight),
+    ?assertEqual(State3, expiry_inflight_msgs(Now, State3)),
+    ?assertEqual(none, next_ack()).
+
+next_ack() ->
+    receive {puback, Ack} -> Ack after 0 -> none end.
+-endif.
