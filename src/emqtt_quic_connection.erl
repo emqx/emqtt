@@ -96,7 +96,7 @@ shutdown(Conn, ErrorCode, S) ->
     ?LOG(info, "quic_peer_conn_shutdown", #{error_code => ErrorCode}, S),
     %% TCP return {shutdown, closed}
     case ErrorCode of
-        success ->
+        0 ->
             %% @TODO we should expect quicer/EMQX to send a custom error code instead.
             %% {stop, normal, S}.
             {stop, {shutdown, normal}, S};
