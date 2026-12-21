@@ -17,8 +17,8 @@ jobs:
             fail-fast: false
             matrix:
               builder:
-                - 5.6-1:1.18.3-27.3.4.2-2
-                - 6.1-3:1.19.1-28.4.1-2
+                - 6.3-1:1.18.3-27.3.4.2-9
+                - 6.3-1:1.19.1-28.4.1-11
               os:
                 - ubuntu20.04
                 - ubuntu22.04
@@ -45,8 +45,12 @@ jobs:
             docker network create emqtt-pkg
             docker run -d --name emqx --network emqtt-pkg -p 127.0.0.1:18083:18083 emqx/emqx:latest
             timeout 120 sh -c 'until curl -sf http://127.0.0.1:18083/status >/dev/null; do sleep 1; done'
-            docker run --rm --name emqtt-${{ matrix.os }}-build --network emqtt-pkg -e EMQTT_TEST_BROKER=emqx -v $(pwd):/emqtt --workdir /emqtt ${BUILDER_IMAGE} /bin/bash -c '
+            docker run --rm --name emqtt-${{ matrix.os }}-build --network emqtt-pkg -e EMQTT_TEST_BROKER=emqx -v $(pwd):/emqtt --workdir /emqtt ${BUILDER_IMAGE} /bin/bash -ec '
               git config --global --add safe.directory "${PWD}"
+              if grep -q "\"Amazon Linux 2\"" /etc/os-release; then
+                alternatives --set python /usr/bin/python2
+                yum install -y perl-IPC-Cmd
+              fi
               .github/workflows/script/build.sh
             '
             sudo bash -c '
