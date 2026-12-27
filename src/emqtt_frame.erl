@@ -426,7 +426,13 @@ parse_property(<<16#28, Val, Bin/binary>>, Props) ->
 parse_property(<<16#29, Val, Bin/binary>>, Props) ->
     parse_property(Bin, Props#{'Subscription-Identifier-Available' => Val});
 parse_property(<<16#2A, Val, Bin/binary>>, Props) ->
-    parse_property(Bin, Props#{'Shared-Subscription-Available' => Val}).
+    parse_property(Bin, Props#{'Shared-Subscription-Available' => Val});
+%% No clause matched: the identifier is not an MQTT 5 property (MQTT 5.0
+%% 2.2.2.2), or it is one with a fixed-length value that is cut short. A
+%% property's data type is fixed by its identifier, so the rest cannot be
+%% skipped: the packet is malformed (MQTT 5.0 4.13).
+parse_property(<<Id, _/binary>>, _Props) ->
+    error({malformed_packet, {invalid_property, Id}}).
 
 parse_variable_byte_integer(Bin) ->
     parse_variable_byte_integer(Bin, 1, 0).
