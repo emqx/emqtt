@@ -2381,8 +2381,22 @@ process_incoming(Bytes, Packets, State = #state{parse_state = ParseState, socket
             %% error callers see) carries only a compact, typed term.
             ?LOG(error, "frame_parse_error",
                  #{reason => Reason, stacktrace => St, data => Bytes}, State),
+            ok = maybe_send_malformed_packet_disconnect(Reason, State),
             maybe_reconnect({frame_parse_error, Reason}, State)
     end.
+
+%% MQTT 5.0 4.13: tell the server why the connection is being closed, with
+%% Reason Code 0x81 (Malformed Packet). There is nothing to send on while
+%% reconnecting, and a failure to send is ignored: the connection is closed
+%% either way.
+maybe_send_malformed_packet_disconnect({malformed_packet, _},
+                                       #state{proto_ver = ?MQTT_PROTO_V5,
+                                              socket = Socket} = State)
+  when Socket =/= ?socket_reconnecting ->
+    _ = send(?DISCONNECT_PACKET(?RC_MALFORMED_PACKET), State),
+    ok;
+maybe_send_malformed_packet_disconnect(_Reason, _State) ->
+    ok.
 
 -compile({inline, [next_events/2]}).
 next_events(_Via, []) -> [];

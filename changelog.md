@@ -1,3 +1,14 @@
+# 1.16.3
+
+- fix: a v5 packet whose properties start with an identifier that MQTT 5 does
+  not define (or a defined one whose fixed-length value is cut short) now
+  raises `{malformed_packet, {invalid_property, Id}}` instead of a bare
+  `function_clause`, so the client exits with
+  `{frame_parse_error, {malformed_packet, {invalid_property, Id}}}`. Before
+  closing the connection on such a packet the client now sends DISCONNECT with
+  Reason Code 0x81 (Malformed Packet), as MQTT 5.0 section 4.13 describes.
+  The QUIC stream callback and the v3/v4 parser are not changed.
+
 # 1.16.2
 
 - fix: reset the keepalive state when reconnecting. A connection lost with a

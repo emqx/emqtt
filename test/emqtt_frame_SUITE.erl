@@ -45,7 +45,9 @@ all() ->
 groups() ->
     [{parse, [parallel],
       [t_parse_cont,
-       t_parse_frame_too_large
+       t_parse_frame_too_large,
+       t_parse_v5_unknown_property_id,
+       t_parse_v5_truncated_property
       ]},
      {connect, [parallel],
       [t_serialize_parse_connect,
@@ -133,6 +135,34 @@ t_parse_frame_too_large(_) ->
     ?catch_error(frame_too_large, parse_serialize(Packet, #{max_size => 256})),
     ?catch_error(frame_too_large, parse_serialize(Packet, #{max_size => 512})),
     ?assertEqual(Packet, parse_serialize(Packet, #{max_size => 2048, version => ?MQTT_PROTO_V4})).
+
+%% A v5 CONNACK whose properties start with an identifier that MQTT 5 does not
+%% define cannot be skipped: the data type of a property depends on its
+%% identifier. The parser must raise a typed `malformed_packet' error, not a
+%% bare `function_clause'.
+t_parse_v5_unknown_property_id(_) ->
+    ParseState = emqtt_frame:initial_parse_state(#{version => ?MQTT_PROTO_V5}),
+    lists:foreach(
+      fun(Id) ->
+              %% CONNACK, remaining length 5: ack flags, reason code,
+              %% properties length 2, then the property bytes.
+              Bin = <<16#20, 5, 0, 0, 2, Id, 0>>,
+              ?assertError({malformed_packet, {invalid_property, Id}},
+                           emqtt_frame:parse(Bin, ParseState))
+      end, [16#00, 16#04, 16#05, 16#2B, 16#FF]),
+    %% A defined identifier still parses.
+    ?assertMatch({ok, #mqtt_packet{variable = #mqtt_packet_connack{
+                                                 properties = #{'Maximum-QoS' := 0}}},
+                  <<>>, _},
+                 emqtt_frame:parse(<<16#20, 5, 0, 0, 2, 16#24, 0>>, ParseState)).
+
+%% The value after a defined identifier is cut short.
+t_parse_v5_truncated_property(_) ->
+    ParseState = emqtt_frame:initial_parse_state(#{version => ?MQTT_PROTO_V5}),
+    %% Message-Expiry-Interval (16#02) carries 4 bytes, only 1 is present.
+    Bin = <<16#20, 5, 0, 0, 2, 16#02, 0>>,
+    ?assertError({malformed_packet, {invalid_property, 16#02}},
+                 emqtt_frame:parse(Bin, ParseState)).
 
 t_serialize_parse_connect(_) ->
     ?PROPTEST(prop_serialize_parse_connect).
